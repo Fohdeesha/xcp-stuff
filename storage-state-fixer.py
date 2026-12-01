@@ -29,7 +29,7 @@ import time
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.18'
+VERSION = '2.19'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -380,7 +380,8 @@ class Skip(Exception):
 _PENDING = [None]
 _SETTLING = [False]
 _SIGNALS = [0]
-_STOP_NOTE = [u'stopping at the next safe point, then putting xapi and HA back']
+STOP_NOTE = u'stopping at the next safe point, then putting xapi and HA back'
+_STOP_NOTE = [STOP_NOTE]
 _WAITING = [None]
 
 
@@ -3087,6 +3088,66 @@ def tap_fds(pid):
     rec['minors'].sort()
     rec['rings'] = sorted(rings)
     return rec
+
+
+def image_current(pid, path):
+    try:
+        want = os.stat(path)
+    except OSError as exc:
+        return 'its image %s cannot be examined: %s' % (path, _text(exc))
+    d, fds, why = fd_dir(pid)
+    if why or d is None:
+        return 'its open files cannot be read: %s' % (why or 'it is gone')
+    roots = path_variants(SR_MOUNT)
+    found = False
+    for fd in fds:
+        p = d + '/' + fd
+        try:
+            t = os.readlink(p)
+        except OSError as exc:
+            if gone(exc):
+                continue
+            return 'fd %s of it cannot be read: %s' % (fd, _text(exc))
+        if not ((t.startswith('/dev/') and not t.startswith(('/dev/xen/', '/dev/shm/', '/dev/pts/'))) or
+                any(t.startswith(v + '/') for v in roots)):
+            continue
+        if t.endswith(' (deleted)'):
+            return 'it holds %s' % t
+        try:
+            st = os.stat(p)
+        except OSError as exc:
+            if gone(exc):
+                continue
+            return 'fd %s of it (%s) cannot be examined: %s' % (fd, t, _text(exc))
+        if (stat.S_ISBLK(want.st_mode) and stat.S_ISBLK(st.st_mode) and st.st_rdev == want.st_rdev) or \
+                (stat.S_ISREG(want.st_mode) and stat.S_ISREG(st.st_mode) and
+                 (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino)):
+            found = True
+    return None if found else 'none of its open files is %s as it is now' % path
+
+
+def image_users(pid, path):
+    st = os.stat(path)
+    img = {'sr': '', 'vdi': '', 'kind': 'block', 'rdev': [os.major(st.st_rdev), os.minor(st.st_rdev)]} \
+        if stat.S_ISBLK(st.st_mode) else {'sr': '', 'vdi': '', 'kind': 'file', 'target': path}
+    return ['pid %d (%s) has its image %s open' % (h['pid'], h['comm'], path)
+            for h in bounded(f_openers, SCAN_BUDGET + 5, [], [img], {}) if h['pid'] != pid and h['hits']]
+
+
+def nbd_link_at(sr, vdi, pid):
+    p = os.path.join(BLKTAP_CTL, 'nbd', sr, vdi)
+    try:
+        t = os.readlink(p)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        if exc.errno == errno.EINVAL:
+            return 'the NBD link %s of the disk is not a link' % p
+        return 'the NBD link %s of the disk cannot be read: %s' % (p, _text(exc))
+    sock = nbd_socket_of(t)
+    if sock is not None and sock[0] == pid:
+        return 'the NBD link %s of the disk points at its socket (%s)' % (p, t)
+    return None
 
 
 def f_tapinfo():
@@ -8977,6 +9038,26 @@ def tap_verdict(pid, minor):
     return 'ok', v
 
 
+def _count(x):
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+def tap_writes(v):
+    if not isinstance(v, dict):
+        return None
+    secs, imgs = v.get('secs'), v.get('images')
+    if not (isinstance(secs, list) and len(secs) == 2 and _count(secs[1]) and isinstance(imgs, list) and imgs):
+        return None
+    n = secs[1]
+    for i in imgs:
+        for k in ('hits', 'fail'):
+            x = i.get(k) if isinstance(i, dict) else None
+            if not (isinstance(x, list) and len(x) == 2 and _count(x[1])):
+                return None
+            n += x[1]
+    return n
+
+
 FORENSICS_NEEDED = ('status', 'fd', 'stacks')
 TAP_END_BUDGET = 150
 STOPPED_BUDGET = 60
@@ -9678,6 +9759,126 @@ def agent_tap_detach(args, source):
             os.close(lockfd)
 
 
+def orphan_proofs(pid, minor, start_ticks, path, sr, vdi):
+    problems = []
+    try:
+        st0 = proc_stat(pid)
+    except EnvironmentError as exc:
+        if gone(exc):
+            return None, []
+        raise
+    if comm_strict(pid) != 'tapdisk':
+        problems.append('pid %d is not a tapdisk any more' % pid)
+    elif start_ticks is None or st0['start_ticks'] != start_ticks:
+        problems.append('pid %d is a tapdisk that started at boot tick %s, not the one read (%s)'
+                        % (pid, st0['start_ticks'], start_ticks))
+    rows = [r for r in f_tapdisks() if r['pid'] == pid]
+    if not (len(rows) == 1 and rows[0]['minor'] == minor and rows[0].get('path') == path and
+            rows[0]['state'] is not None and not rows[0]['state'] & ~LOG_DROPPED):
+        problems.append('tap-ctl lists tapdisk pid %d as %s, not running on minor %d with %s'
+                        % (pid, '; '.join(r.get('raw') or '?' for r in rows) or 'nothing', minor, path))
+    fds = tap_fds(pid)
+    if fds.get('unread') or fds.get('gone'):
+        problems.append('its open files cannot be read: %s' % (fds.get('unread') or 'it is gone'))
+    else:
+        if fds['minors'] != [minor]:
+            problems.append('it holds tap minor(s) %s, not just %d' % (fds['minors'], minor))
+        if fds.get('rings') or fds.get('gntdev') or fds.get('evtchn'):
+            problems.append('it holds a guest ring (%s)' % canon([fds.get('rings'), fds.get('gntdev'), fds.get('evtchn')]))
+    try:
+        maps = sum(1 for l in read_text('%s/%d/maps' % (PROC, pid)).splitlines() if l.endswith(GNTDEV))
+        if maps:
+            problems.append('it maps %d guest grant page range(s) (/dev/xen/gntdev)' % maps)
+    except EnvironmentError as exc:
+        problems.append('its memory mappings could not be read (%s), so whether it maps a guest ring is not '
+                        'established' % _text(exc))
+    kind, val = tap_verdict(pid, minor)
+    if kind != 'ok' or not isinstance(val, dict):
+        problems.append('its tap-ctl stats answer %s (%s)' % (kind, canon(val)[:120]))
+    elif val.get('reqs_outstanding') != 0 or 'xenbus' in val:
+        problems.append('its tap-ctl stats show %s' % ('a connected guest ring' if 'xenbus' in val else
+                                                       '%s request(s) outstanding' % val.get('reqs_outstanding')))
+    else:
+        writes = tap_writes(val)
+        if writes is None:
+            problems.append('its tap-ctl stats do not show how much it wrote (%s)' % canon(val)[:120])
+        elif writes:
+            problems.append('its tap-ctl stats show %d write(s) or written sector(s) since it started, so its close '
+                            'writes the image\'s footer from what it holds in memory' % writes)
+    why = image_current(pid, path)
+    if why:
+        problems.append(why)
+    stuck = d_threads(pid)
+    if stuck:
+        problems.append('thread(s) %s of it are in D state' % ', '.join(stuck[:6]))
+    try:
+        problems.extend(bounded(tapctl_runs, SCAN_BUDGET))
+    except Failed as exc:
+        problems.append('the processes here were not read (%s), so whether tap-ctl talks to it is not established'
+                        % _text(exc))
+    try:
+        for c in socket_clients(pid):
+            problems.append('a process is connected to one of its sockets: %s' % c)
+    except (Failed, EnvironmentError) as exc:
+        problems.append('who is connected to its sockets is not established: %s' % _text(exc))
+    why = nbd_link_at(sr, vdi, pid)
+    if why:
+        problems.append(why)
+    try:
+        users, nodes, blk = minor_users(minor, (pid,))
+        users = users + image_users(pid, path)
+    except Exception as exc:
+        return st0, problems + ['who holds tap minor %d or its image is not established: %s' % (minor, _text(exc))]
+    problems.extend(users)
+    for n in nodes:
+        problems.append('the backend node of VDI %s points at tap minor %d' % (n['vdi'], minor))
+    try:
+        xs = xs_backend()
+    except Failed as exc:
+        return st0, problems + [_text(exc)]
+    tapmaj = blk['majors'].get('tapdev')
+    dev = '%x:%x' % (tapmaj, minor) if tapmaj is not None else None
+    for k, v in sorted(xs.items()):
+        if (k.endswith('/physical-device') and dev is not None and v == dev) or (k.endswith('/params') and v == path):
+            problems.append('xenstore %s names it' % k)
+    return st0, problems
+
+
+def agent_orphan_end(args, source):
+    pid, minor, path = int(args['pid']), int(args['minor']), _text(args.get('path') or '')
+    sr, vdi = _text(args.get('sr') or ''), _text(args.get('vdi') or '')
+    budget = float(args.get('budget') or 0)
+    if pid <= 1 or minor < 0 or not path.startswith('/') or not UUID_RE.match(sr) or not UUID_RE.match(vdi) or \
+            budget <= 0:
+        raise Failed('bad pid, minor, path, SR, VDI or budget')
+    began = _now()
+    lockfd = sm_vdi_lock(vdi)
+    if lockfd is None:
+        return {'done': False, 'problems': ['SM holds the lock of VDI %s: an SM operation on it is running' % vdi]}
+    try:
+        st0, problems = orphan_proofs(pid, minor, args.get('start_ticks'), path, sr, vdi)
+        if st0 is None:
+            return {'done': False, 'already': True, 'problems': []}
+        if problems:
+            return {'done': False, 'problems': problems}
+        if _now() - began > budget:
+            return {'done': False, 'problems': ['its checks took %ds, longer than the %ds the locks on the other hosts '
+                                                'leave for them, so it is not closed now: run the tool again'
+                                                % (_now() - began, budget)]}
+        r = run([TAPCTL, 'close', '-p', str(pid), '-m', str(minor), '-t', '120'], CLOSE_TIMEOUT)
+        if not r.ok:
+            return {'done': False, 'did': True, 'problems': ['tap-ctl close -p %d -m %d %s' % (pid, minor, r.why())]}
+        fds = tap_fds(pid)
+        left = fds.get('images') if not (fds.get('unread') or fds.get('gone')) else None
+        if left:
+            return {'done': False, 'did': True, 'problems': ['tap-ctl close -p %d -m %d answered, and it still has %s '
+                                                             'open' % (pid, minor, ', '.join(i.get('path') or '?'
+                                                                                             for i in left[:2]))]}
+        return {'done': True, 'did': True, 'problems': []}
+    finally:
+        os.close(lockfd)
+
+
 def agent_ctl_clean(args, source):
     pid = int(args['pid'])
     if pid <= 1:
@@ -9754,6 +9955,9 @@ TEARDOWN_CALL = TEARDOWN_BUDGET + 180
 CLOSE_TIMEOUT = 150
 DETACH_TIMEOUT = 60
 EXIT_WAIT = 20
+ORPHAN_BUDGET = 60
+ORPHAN_MARGIN = ORPHAN_BUDGET + CLOSE_TIMEOUT + 30
+ORPHAN_HOLD = ORPHAN_MARGIN + 40
 
 
 def agent_sm_teardown(args, source):
@@ -11230,7 +11434,8 @@ VERBS = {'facts': lambda a, s: agent_facts(a), 'act-start': agent_act_start, 'ac
          'fetch-backup': agent_fetch_backup, 'unlink-abort': agent_unlink_abort, 'xapi-ensure': agent_xapi_ensure,
          'reset-marker': agent_reset_marker, 'dps-write': agent_dps_write,
          'smlog-tail': agent_smlog_tail, 'xlog-grep': agent_xlog_grep, 'tap-stats': agent_tap_stats,
-         'tap-end': agent_tap_end, 'tap-free': agent_tap_free, 'tap-detach': agent_tap_detach, 'nbd-end': agent_nbd_end,
+         'tap-end': agent_tap_end, 'tap-free': agent_tap_free, 'tap-detach': agent_tap_detach,
+         'orphan-end': agent_orphan_end, 'nbd-end': agent_nbd_end,
          'sm-teardown': agent_sm_teardown, 'ctl-clean': agent_ctl_clean, 'attach-clean': agent_attach_clean,
          'fence-start': agent_fence_start, 'fence-status': agent_fence_status, 'fence-release': agent_fence_release,
          'fence-extend': agent_fence_extend, 'domains': agent_domains, 'drbd-down': agent_drbd_down,
@@ -12473,12 +12678,13 @@ class HostView(object):
         rec = (self.tapinfo or {}).get(str(row['pid']))
         log = ((self.taplog or {}).get('pids') or {}).get(str(row['pid']))
         h = {'stats': 'unasked', 'reqs': None, 'ring': None, 'ringfds': None, 'maps': None, 'rings': [], 'log': log,
-             'deadring_log': None, 'closing': None, 'busy': None, 'why': []}
+             'deadring_log': None, 'closing': None, 'busy': None, 'why': [], 'writes': None}
         if st is not None and st.get('ok'):
             v = st.get('value')
             if isinstance(v, dict) and isinstance(v.get('reqs_outstanding'), int) and \
                     not isinstance(v.get('reqs_outstanding'), bool):
                 h['stats'], h['reqs'], h['ring'] = 'ok', v['reqs_outstanding'], 'xenbus' in v
+                h['writes'] = tap_writes(v)
             else:
                 h['stats'] = 'unreadable'
         elif st is not None:
@@ -18800,7 +19006,7 @@ def c14_evidence(a, hv, row):
     return out
 
 
-def c14_text(a, hv, row):
+def orphan_image(a, hv, row):
     m = a.model
     p = row.get('path') or ''
     vdis = [u for u in path_uuids(p) if u in m.vdi_by_uuid]
@@ -18809,19 +19015,194 @@ def c14_text(a, hv, row):
     st = a.statfiles.get((hv.uuid, p)) if p.startswith(('/var/run/sr-mount/', '/run/sr-mount/')) else None
     there = (mm is not None and names is not None and mm.group(2) in [n for n, attr in names]) or \
         bool(st and st.get('exists'))
-    head = 'no SM backend node and no datapath name it: possibly an orphan. '
-    if len(vdis) == 1 and there:
-        head += ('It has the image of VDI %s open, and that image still exists: what SM leaves when an activation '
-                 'fails after it started the tapdisk (the receiving side of a failed migration, for one). '
-                 'orphan-tapdisk.py is not for it (it needs the image gone), and this tool does not end it: once VDI '
-                 '%s is attached nowhere (its VM halted), tap-ctl close, detach and free of it end it by hand. '
-                 'Meanwhile ' % (m.name_vdi(m.vdi_by_uuid[vdis[0]]), vdis[0]))
+    return vdis[0] if len(vdis) == 1 and there and not row.get('unlisted') else None
+
+
+def orphan_hosts(m, sref, vu):
+    hrefs = set(m.plugged_hosts(sref))
+    mref = m.sr_master(sref)
+    if mref is not None:
+        hrefs.add(mref)
+    vref = m.vdi_by_uuid.get(vu)
+    for k in (m.vdis[vref].get('sm_config') or {}) if vref in m.vdis else {}:
+        if k.startswith('host_') and k[len('host_'):] in m.hosts:
+            hrefs.add(k[len('host_'):])
+    return hrefs
+
+
+def orphan_users(m, vref, host_uuid):
+    problems, waits = [], []
+    v = m.vdis[vref]
+    for r, vbd in vdi_vbds(m, vref):
+        vm = m.vms.get(vbd['VM']) or {}
+        name = vm.get('name_label') or vbd['VM']
+        if vbd['currently_attached']:
+            problems.append('VBD %s of the disk is attached (VM "%s")' % (vbd['uuid'], name))
+        ops = sorted(set((vbd.get('current_operations') or {}).values()))
+        if ops:
+            waits.append('xapi has %s in progress on VBD %s of the disk' % (', '.join(ops), vbd['uuid']))
+        ops = sorted(set((vm.get('current_operations') or {}).values()))
+        if ops:
+            waits.append('xapi has %s in progress on VM "%s", which has the disk' % (', '.join(ops), name))
+        if vm and not vm.get('is_control_domain') and vm.get('power_state') != 'Halted':
+            problems.append('VM "%s", which has the disk, is %s' % (name, vm.get('power_state')))
+    ops = sorted(set((v.get('current_operations') or {}).values()))
+    if ops:
+        waits.append('xapi has %s in progress on the disk' % ', '.join(ops))
+    own = ['host_' + r for r, h in m.hosts.items() if h['uuid'] == host_uuid]
+    for k, val in sorted((v.get('sm_config') or {}).items()):
+        if k.startswith('host_') and k not in own:
+            problems.append('the disk carries sm-config %s=%s: SM has it active on %s' % (
+                k, val, m.name_host(k[len('host_'):])))
+        elif k == 'paused':
+            problems.append('the disk carries SM\'s sm-config paused key')
+        elif k in ('activating', 'relinking'):
+            waits.append('the disk carries SM\'s sm-config %s key' % k)
+    return problems, waits
+
+
+def eval_orphan_end(a, opts, hv, row, vu):
+    m = a.model
+    vref = m.vdi_by_uuid[vu]
+    v = m.vdis[vref]
+    sr = m.srs.get(v['SR'])
+    k = ('C14', hv.uuid, row['pid'], row['minor'])
+    title = 'C14 tapdisk pid %s minor %s on %s, VDI %s' % (row['pid'], row['minor'], hv.name, m.name_vdi(vref))
+    evidence = c14_evidence(a, hv, row) + [
+        'it has the image of VDI %s open, and that image still exists: what SM leaves when an activation fails after it '
+        'started the tapdisk (the receiving side of a failed migration, for one)' % vu]
+    problems, unknowns, waits, guest = [], [], [], []
+    writes = None
+    if sr is None:
+        problems.append('its SR is not known to xapi')
+    if row['state'] is None:
+        unknowns.append('its state is not known')
+    elif row['state'] & ~LOG_DROPPED:
+        problems.append('it is in state %s, not plainly running' % tap_state_text(row['state']))
+    info = (hv.tapinfo or {}).get(str(row['pid']))
+    if info is None or info.get('unread'):
+        unknowns.append('its open files were not read')
     else:
-        head += 'Investigate with orphan-tapdisk.py (fence, then teardown). This tool never touches it, and '
-    return head + ('nothing that reaches the disk chain it serves is done while it is there (no dom0 VBD release, '
-                   'datapath teardown, sm-config key removal or unpause of a disk of that chain; of the whole SR when '
-                   'it cannot be mapped to a disk), and no abort flag removal or GC start on its SR (only dead records '
-                   'in storage.db, which never reach the SR, are still removed)')
+        if info.get('start_ticks') is None:
+            unknowns.append('when it started was not read, so it cannot be told apart from a later process')
+        if tap_age(a, hv, row) is None:
+            unknowns.append('how long it has run was not read, so it cannot be told apart from an attach in progress')
+        if info.get('rings') or info.get('gntdev') or info.get('evtchn'):
+            guest.append('it holds a guest ring')
+        if 'maps' not in info or info.get('maps') is None:
+            unknowns.append('its memory mappings were not read, so whether it maps a guest ring is not established')
+        elif info['maps']:
+            guest.append('it maps %d guest grant page range(s)' % info['maps'])
+        for i in info.get('images') or []:
+            if _text((i or {}).get('path') or '').endswith(' (deleted)'):
+                problems.append('it holds %s: the file it has open is no longer the one that name has' % i['path'])
+    h = hv.tap_health(row)
+    if h['stats'] != 'ok':
+        unknowns.append('its tap-ctl stats were %s' % h['stats'])
+    elif h['reqs'] or h['ring']:
+        guest.append('its tap-ctl stats show %s' % ('a connected guest ring' if h['ring'] else
+                                                    '%s request(s) outstanding' % h['reqs']))
+    elif h['writes'] is None:
+        unknowns.append('its tap-ctl stats do not show how much it wrote')
+    elif h['writes']:
+        writes = h['writes']
+        problems.append('it has written to the image since it started (%d write(s) or written sector(s) in its tap-ctl '
+                        'stats), so its close writes the image\'s footer from what it holds in memory' % writes)
+    for p in tap_clients(hv, row['pid']):
+        waits.append('tap-ctl pid %d is talking to it (%s)' % (p['pid'], ' '.join((p.get('argv') or [])[1:6])))
+    named = [n['vdi'] for n in hv.back_minor.get(row['minor'], [])]
+    if named:
+        problems.append('the backend node of VDI %s names its tap minor %s' % (', '.join(named), row['minor']))
+    if hv.xenstore is None:
+        unknowns.append('the xenstore backends on %s were not read' % hv.name)
+    elif hv.tap_major is not None:
+        dev = '%x:%x' % (hv.tap_major, row['minor'])
+        for k2, v2 in sorted(hv.xenstore.items()):
+            if (k2.endswith('/physical-device') and v2 == dev) or (k2.endswith('/params') and v2 == row.get('path')):
+                guest.append('xenstore %s names it' % k2)
+    if hv.nbdlinks is None:
+        unknowns.append('the NBD links on %s were not read' % hv.name)
+    elif sr is not None:
+        nl = hv.nbd_link.get((sr['uuid'], vu)) or {}
+        sock = nbd_socket_of(nl.get('target')) if nl.get('kind') == 'link' else None
+        if sock is not None and sock[0] == row['pid']:
+            problems.append('the NBD link of the disk on %s points at its socket (%s)' % (hv.name, nl['target']))
+    p2, w2 = orphan_users(m, vref, hv.uuid)
+    problems.extend(p2)
+    waits.extend(w2)
+    kids = [d for d in descendants(m, vref) if d != vu]
+    if kids:
+        problems.append('the disk is the parent of %s' % ', '.join(kids[:3]))
+    scope = (orphan_hosts(m, v['SR'], vu) if sr is not None else set(m.hosts)) | set([hv.href])
+    for href in sorted(scope, key=lambda r: m.hosts[r]['uuid'] if r in m.hosts else r):
+        if href not in m.hosts:
+            continue
+        h2 = a.view(href)
+        if not h2.live or h2.doc is None:
+            unknowns.append('%s was not read, so whether the disk is used there is not established' % h2.name)
+            continue
+        if h2.claim is None:
+            unknowns.append('the storage.db of %s was not read' % h2.name)
+        else:
+            dps = sorted(dp for dp, cl in h2.claim.items() if any(c[1] == vu for c in cl))
+            if dps:
+                problems.append('storage.db of %s holds datapath %s of the disk' % (h2.name, ', '.join(dps)))
+        if h2.taps is None:
+            unknowns.append('the tapdisks of %s were not read' % h2.name)
+        else:
+            for x in h2.tap_vdis.get(vu, []):
+                if h2.uuid == hv.uuid and x['pid'] == row['pid']:
+                    continue
+                if vu in (h2.row_ident.get((x['pid'], x['minor'])) or ()) or vu in path_uuids(x.get('path') or ''):
+                    problems.append('tapdisk pid %s on %s also serves the disk' % (x['pid'], h2.name))
+                else:
+                    evidence.append('the disk\'s backend node on %s names the tap minor of tapdisk pid %s, which serves '
+                                    '%s, not this disk (C20): that node is left to its own finding, and this tapdisk '
+                                    'is not that one' % (h2.name, x['pid'], x.get('path') or 'something else'))
+    verdict, reason = verdict_of(uniq(guest + problems), uniq(unknowns), uniq(waits))
+    head = 'no SM backend node and no datapath name it, and it has the image of VDI %s open' % vu
+    if verdict == FIX:
+        reason = ('%s, as the file or device that name has now, and has written nothing to it; it serves no guest (no '
+                  'ring, no request, no xenstore backend), and nothing uses the disk on any host that has its SR (no '
+                  'attached VBD, no VM that is not halted, no datapath, no other tapdisk, no SM key or xapi operation). '
+                  'It is closed with SM\'s lock on the disk held on every host that has the SR, once xapi\'s view of the '
+                  'disk is read again under those locks and its own proofs again on %s; then it is detached, and its '
+                  'tap minor released. SM\'s host_ key, phy link and LV activation for the disk on %s are left as they '
+                  'are (SM\'s next read-write attach of the disk clears a stale host_ key once the disk is open nowhere)'
+                  % (head, hv.name, hv.name))
+    elif guest:
+        reason = ('no SM backend node and no datapath name it, but it may serve a guest: %s. It is not ended, and it is '
+                  'not to be closed by hand either until that guest is found (xl list, and the xenstore backends on '
+                  '%s). %s' % ('; '.join(uniq(guest)), hv.name, c14_meanwhile()))
+    elif writes:
+        reason = ('%s, and it is not ended: %s. A close by hand does the same, which is right only if nothing wrote the '
+                  'image since this tapdisk did, so have it looked at before it is ended (orphan-tapdisk.py is not for it: '
+                  'it needs the image gone). %s' % (head, reason, c14_meanwhile()))
+    else:
+        reason = ('%s: what SM leaves when an activation fails after it started the tapdisk (orphan-tapdisk.py is not '
+                  'for it: it needs the image gone). This tool ends it once this clears: %s. %s'
+                  % (head, reason, c14_meanwhile()))
+    info = info or {}
+    item = {'cls': 'C14', 'phase': 'L', 'action': 'end-orphan', 'host': hv.uuid, 'pid': row['pid'],
+            'minor': row['minor'], 'start_ticks': info.get('start_ticks'), 'path': row.get('path'), 'vdi': vu,
+            'sr': sr['uuid'] if sr else None}
+    return ev(k, 'C14', verdict, hv.uuid, title, reason, evidence, sig=[row['pid'], row['minor'], row.get('path'), vu],
+              item=item if verdict == FIX else None)
+
+
+C14_HOLD = ('nothing that reaches the disk chain it serves is done while it is there (no dom0 VBD release, datapath '
+            'teardown, sm-config key removal or unpause of a disk of that chain; of the whole SR when it cannot be mapped '
+            'to a disk), and no abort flag removal or GC start on its SR (only dead records in storage.db, which never '
+            'reach the SR, are still removed)')
+
+
+def c14_meanwhile():
+    return 'Meanwhile %s' % C14_HOLD
+
+
+def c14_text(a, hv, row):
+    return ('no SM backend node and no datapath name it: possibly an orphan. Investigate with orphan-tapdisk.py (fence, '
+            'then teardown). This tool never touches it, and %s' % C14_HOLD)
 
 
 def eval_taps(a, opts):
@@ -18873,6 +19254,10 @@ def eval_taps(a, opts):
                               '%s, it is judged as a possible orphan' % (format_age(max(age, 0)),
                                                                           format_age(TRANSIENT_TAP_AGE)),
                               c14_evidence(a, hv, row)))
+                continue
+            vu = orphan_image(a, hv, row)
+            if vu:
+                out.append(eval_orphan_end(a, opts, hv, row, vu))
                 continue
             out.append(ev(('C14', hv.uuid, row['pid'], row['minor']), 'C14', REPORT, hv.uuid,
                           'C14 tapdisk pid %s minor %s on %s' % (row['pid'], row['minor'], hv.name),
@@ -20985,8 +21370,8 @@ def temp_domain_why(a, href, vm, domid, tid, x):
     where, unread = elsewhere(a, href, vm)
     if where:
         return ('%s; its migration\'s receiving domain %s on %s still has the VM\'s uuid (C33): it is removed first '
-                '(this run does that when it can), and the next run then fixes this one' % (head, where[0][1],
-                                                                                             where[0][0]))
+                '(this run does that when it can), and this one is then fixed in the run\'s second round, once the pool '
+                'is read again (or by the next run)' % (head, where[0][1], where[0][0]))
     if unread:
         return '%s, and whether it runs on another host is not established: %s' % (head, '; '.join(unread[:2]))
     for vb in vm.get('VBDs') or []:
@@ -22346,8 +22731,8 @@ def eval_receiving(a, opts):
                 srcleft = True
                 evidence.append('domain %s on %s, where xapi records the VM, is %s, the suspended source of the same '
                                 'failed migration (C26): the guest runs nowhere. This receiving domain, which never ran, '
-                                'is removed first; the source leftover is ended by the next run of this tool, once '
-                                'nothing here holds the disks' % (tdom[0], on, vu[:24] + '000000000000'))
+                                'is removed first; the source leftover is ended in the run\'s second round (or by the '
+                                'next run), once nothing here holds the disks' % (tdom[0], on, vu[:24] + '000000000000'))
             elif not mine:
                 problems.append('no domain on %s is that VM' % on)
             else:
@@ -22370,7 +22755,8 @@ def eval_receiving(a, opts):
                               'never ran, and the guest is down (xapi still records it on %s, where only its suspended '
                               'source leftover is). xenops-cli shutdown and remove on %s do what xapi\'s own start-up '
                               'does with such a domain (it tears the disks it plugged down through SM here); the '
-                              'leftover on %s is ended by the next run, and the VM is then started by hand'
+                              'leftover on %s is ended in the run\'s second round (or by the next run), and the VM is '
+                              'then started by hand'
                               % (on, on, hv.name, on))
                 if left:
                     reason += ('; %d tapdisk(s) of its disks here are not reached by that teardown and stay running with '
@@ -24468,6 +24854,12 @@ def describe_item(model, it):
                 u'exits), then release tap minor %s (tap-ctl free) if nothing names it' % (
                     it['pid'], it['minor'], hn, u'VDI %s' % vdi_text(model, was) if was else u'a disk no VDI in xapi has',
                     u' (no backend node names it any more)' if not it['vdi'] else u'', it['minor']))
+    if a == 'end-orphan':
+        return (u'end orphan tapdisk pid %s (minor %s) on %s, which has the image of VDI %s open, has written nothing '
+                u'to it, and serves no guest, while nothing uses that disk: tap-ctl close with SM\'s lock on the disk held '
+                u'on every host that has its SR, then tap-ctl detach (it exits) and tap-ctl free of minor %s if nothing '
+                u'names it. SM\'s host_ key, phy link and LV activation for the disk on %s are left as they are' % (
+                    it['pid'], it['minor'], hn, vdi_text(model, it['vdi']), it['minor'], hn))
     if a == 'xenops-remove':
         vm = [v for v in model.vms.values() if v['uuid'] == it.get('vm')]
         name = u'VM "%s"' % vm[0]['name_label'] if vm else u'VM %s' % it.get('vm')
@@ -24615,11 +25007,15 @@ def print_plan(ctx, audit, plan, ha):
             for i, line in enumerate(wrap(txt, 92)):
                 say((u'   %3d. %s' % (it['seq'], line)) if i == 0 else (u'        %s' % line))
     if ha is not None and any(restarts_xapi(it) for it in plan):
-        for line in wrap(u'HA is turned off for the whole pool for the xapi restart(s), and on again right after them. '
-                         u'A VM a restart records halted is kept from HA\'s restart (its HA restart priority is held '
-                         u'off, and kept in its other-config:%s) until its disks are free, and then put back, in this '
-                         u'run or a later one.%s' % (HOLD_KEY, ha_cycle_note(model)), 92):
+        for line in wrap(ha_cycle_text(model), 92):
             say(u'  %s' % line)
+
+
+def ha_cycle_text(model):
+    return (u'HA is turned off for the whole pool for the xapi restart(s), and on again right after them. A VM a '
+            u'restart records halted is kept from HA\'s restart (its HA restart priority is held off, and kept in its '
+            u'other-config:%s) until its disks are free, and then put back, in this run or a later one.%s'
+            % (HOLD_KEY, ha_cycle_note(model)))
 
 
 def ha_cycle_note(model):
@@ -24979,6 +25375,7 @@ class Engine(object):
         self.acts = {}
         self.act_ended = set()
         self.end_inert = set()
+        self.noted = set()
         self.pre_notes = {}
         self.gate_notes = {}
         self.flag_gone = set()
@@ -25787,6 +26184,9 @@ class Engine(object):
 
     def resync_notes(self):
         for vu in list(sorted(self.resynced)) + [v for v in self.flipped if v not in self.resynced]:
+            if vu in self.noted:
+                continue
+            self.noted.add(vu)
             name = self.vm_name(vu)
             first = ('VM "%s" (%s) is halted now (C26)' % (name, vu) if vu in self.resynced else
                      'the xapi restart on %s also recorded VM "%s" (%s) halted (its domain was gone, which this run had '
@@ -25917,6 +26317,10 @@ class Engine(object):
             return k == ['C32', it['host']]
         if it['action'] == 'domain-remove':
             return k == ['C33', it['host'], it['vm']]
+        if it['action'] == 'end-orphan':
+            return k == ['C14', it['host'], it['pid'], it['minor']]
+        if it['action'] == 'end-closed':
+            return k == ['C21', it['host'], it['pid'], it['minor']]
         return False
 
     def all_hosts_ha(self, with_ready=False, only=None):
@@ -26721,6 +27125,7 @@ class Engine(object):
             self.j.rec('act_begin', host=h.uuid, attempt=attempt, items=spec['items'], resync=spec['resync'],
                        adopt=spec['adopt'])
             self.acts[h.uuid] = attempt
+            self.settled[h.uuid] = False
             self.act_items[h.uuid] = list(items)
             self.act_resyncs[h.uuid] = list(resyncs)
             step('  %s: handing the stop/edit/start to its agent (it runs detached, with a guardian that starts '
@@ -27344,10 +27749,24 @@ class Engine(object):
         if late:
             raise Skip('HA is not touched: xapi on %s has not finished initialising, and HA could not be enabled '
                        'again around it' % ', '.join(late))
+        return now
+
+    def save_ha(self):
+        self.j.rec('ha_capture', ha=self.ha.d)
+        try:
+            write_json_atomic(os.path.join(self.run_dir, 'ha.json'), self.ha.d)
+        except EnvironmentError as exc:
+            warn('the HA settings could not be written to ha.json (%s); the run record keeps them too' % _text(exc))
 
     def disable_ha(self):
         m = Model(pool_snapshot(self.ctx.api))
-        self.ha_off_problems(m)
+        now = self.ha_off_problems(m)
+        for k in ('enabled', 'vms', 'plan'):
+            self.ha.d[k] = now.d[k]
+        try:
+            self.save_ha()
+        except EnvironmentError as exc:
+            raise Skip('HA is not touched: the HA settings could not be recorded in the run record (%s)' % _text(exc))
         busy = [t for t in m.pending_tasks(work=True) if not m.is_gc_task(t)]
         if busy:
             self.j.rec('ha_disable_tasks', tasks=[[t['uuid'], t['name_label']] for t in busy[:20]])
@@ -28353,6 +28772,8 @@ class Engine(object):
                 self.domain_remove(it)
             elif it['action'] == 'end-closed':
                 self.end_closed(it)
+            elif it['action'] == 'end-orphan':
+                self.end_orphan(it)
             elif it['action'] == 'xenops-remove':
                 self.xenops_remove(it)
             else:
@@ -28380,6 +28801,75 @@ class Engine(object):
                                % (it['id'], h.name, '; '.join(res.get('problems') or ['no detail'])))
             return self.result(it, 'skipped', 'not removed: %s' % '; '.join((res.get('problems') or ['no detail'])[:4]))
         self.result(it, 'fixed', 'removed xenopsd record %s on %s (no domain had it)' % (it['id'], h.name))
+
+    def end_orphan(self, it):
+        h = self.host(it['host'])
+        fresh, e, why = self.fresh_check(h, it)
+        if e is None:
+            hv = fresh.view(fresh.model.host_by_uuid[h.uuid])
+            if hv.tapinfo is not None and str(it['pid']) not in hv.tapinfo:
+                return self.result(it, 'already-fixed', 'tapdisk pid %s is gone' % it['pid'])
+            return self.result(it, 'skipped', why)
+        moved = self.changed(fresh, h, vdis=[it['vdi']], srs=[it['sr']])
+        if moved:
+            return self.result(it, 'skipped', 'something changed since it was re-checked (%s); run the tool again'
+                               % moved)
+        plan, why = self.orphan_fence_plan(fresh, it)
+        if plan is None:
+            return self.result(it, 'skipped', 'not ended: %s' % why)
+        fences, why = self.fence_up(it, plan, hold=ORPHAN_HOLD)
+        try:
+            if why:
+                return self.result(it, 'skipped', 'not ended: %s' % why)
+            busy = self.orphan_busy(fresh, it, plan)
+            if busy:
+                return self.result(it, 'skipped', 'not ended: %s' % busy)
+            lost = self.fence_check(fences, ORPHAN_MARGIN)
+            if lost:
+                return self.result(it, 'skipped', 'not ended: %s' % lost)
+            self.act_on(it)
+            try:
+                res = self.ctx.transport.call(h, 'orphan-end', {'pid': it['pid'], 'minor': it['minor'],
+                                                                'start_ticks': it.get('start_ticks'),
+                                                                'path': it['path'], 'sr': it['sr'], 'vdi': it['vdi'],
+                                                                'budget': ORPHAN_BUDGET},
+                                              timeout=ORPHAN_BUDGET + SCAN_BUDGET * 3 + CLOSE_TIMEOUT + 60)
+            except CallError as exc:
+                self.fail_item(it, call_outcome(exc, 'closes tapdisk pid %s minor %s on %s' % (it['pid'], it['minor'],
+                                                                                             h.name)))
+            lost = self.fence_check(fences, 0) if res.get('did') else None
+            self.j.rec('orphan_end', seq=it['seq'], host=h.uuid, result=res, lost=lost)
+            if res.get('already'):
+                return self.result(it, 'already-fixed', 'tapdisk pid %s is gone' % it['pid'])
+            if not res.get('done'):
+                if res.get('did'):
+                    self.fail_item(it, 'tap-ctl close was sent to tapdisk pid %s minor %s on %s, and then: %s'
+                                   % (it['pid'], it['minor'], h.name, '; '.join(res.get('problems') or ['no detail'])))
+                return self.result(it, 'skipped', 'not ended, and nothing was changed: %s'
+                                   % '; '.join((res.get('problems') or ['no detail'])[:6]))
+            if lost:
+                self.fail_item(it, 'tapdisk pid %s was closed, but %s, so that no SM operation on the disk ran on '
+                                   'another host meanwhile is not established' % (it['pid'], lost))
+        finally:
+            self.fence_down(fences)
+        text, why = self.detach_closed(it, h, it)
+        if why is not None:
+            self.fail_item(it, 'tapdisk pid %s (minor %s) was closed (it has no image open any more), but %s; it is '
+                               'left closed, which holds nothing' % (it['pid'], it['minor'], why))
+        text = ('closed tapdisk pid %s (minor %s), which had written nothing, %s' % (
+            it['pid'], it['minor'], 'and it was gone before its detach' if text.startswith('tapdisk pid') else
+            'then detached it, and it exited'))
+        try:
+            res = self.ctx.transport.call(h, 'tap-free', {'minor': it['minor']}, timeout=180)
+        except CallError as exc:
+            res = {'problems': [_text(exc)]}
+        self.j.rec('tap_free', seq=it['seq'], host=h.uuid, minor=it['minor'], result=res)
+        if res.get('done') or res.get('already'):
+            text += '; released tap minor %s' % it['minor']
+        else:
+            text += '; tap minor %s stays allocated (%s)' % (it['minor'], '; '.join((res.get('problems') or
+                                                                                    ['no detail'])[:3]))
+        self.result(it, 'fixed', text)
 
     def end_closed(self, it):
         h = self.host(it['host'])
@@ -30355,6 +30845,44 @@ class Engine(object):
             return None, 'no host has the SR plugged, so no SM lock can keep the writers of the key away'
         return plan, None
 
+    def orphan_fence_plan(self, fresh, it):
+        m = fresh.model
+        sref = m.sr_by_uuid.get(it['sr'])
+        if sref is None:
+            return None, 'the SR is gone'
+        plan = []
+        for href in sorted(orphan_hosts(m, sref, it['vdi']), key=lambda r: m.hosts[r]['uuid'] if r in m.hosts else r):
+            if href not in m.hosts or not m.host_live(href):
+                return None, ('host %s has the SR plugged but is not live, so SM\'s lock on the disk cannot be taken '
+                              'there' % m.name_host(href))
+            if m.hosts[href]['uuid'] != it['host']:
+                plan.append((self.host(m.hosts[href]['uuid']), [['vdi', it['vdi']]]))
+        return plan, None
+
+    def orphan_busy(self, fresh, it, plan):
+        try:
+            m = Model(pool_snapshot(self.ctx.api))
+        except Exception as exc:
+            return 'the pool could not be read again under the locks: %s' % _text(exc)
+        vref = m.vdi_by_uuid.get(it['vdi'])
+        if vref is None:
+            return 'VDI %s is gone from xapi' % it['vdi']
+        problems, waits = orphan_users(m, vref, it['host'])
+        busy = problems + waits
+        sref = m.sr_by_uuid.get(it['sr'])
+        covered = set(h.uuid for h, locks in plan) | set([it['host']])
+        extra = sorted(m.hosts[r]['name_label'] for r in (orphan_hosts(m, sref, it['vdi']) if sref else ())
+                       if r in m.hosts and m.hosts[r]['uuid'] not in covered)
+        if extra:
+            busy.append('%s now %s the SR plugged and %s not covered by the lock' % (
+                ', '.join(extra), 'has' if len(extra) == 1 else 'have', 'is' if len(extra) == 1 else 'are'))
+        if busy:
+            return 'the disk is in use now or about to be: %s' % '; '.join(busy[:3])
+        moved = self.changed(fresh, None, vdis=[it['vdi']], srs=[it['sr']])
+        if moved:
+            return 'something changed since it was re-checked (%s); run the tool again' % moved
+        return None
+
     def flag_final(self, fresh, it, plan, fences, allow=(), allow_vbds=(), allow_flags=False):
         lost = self.fence_check(fences, FENCE_MARGIN)
         if lost:
@@ -31891,54 +32419,113 @@ def round2_sets(eng, plan, ha):
                 fixed['pid'].add((h, _text(pid)))
         if it.get('domid') is not None:
             fixed['dom'].add((h, _text(it['domid'])))
-    auto, ask_ = [], []
+    auto, own_ask, new = [], [], []
     for it in plan:
-        if item_key(it) in tried or (restarts_xapi(it) and ha is not None):
+        if item_key(it) in tried:
             continue
         h = it.get('host')
         own = (it.get('vdi') and (h, it['vdi']) in fixed['vdi']) or \
             (it.get('minor') is not None and (h, it['minor']) in fixed['minor']) or \
             (it.get('pid') is not None and (h, _text(it['pid'])) in fixed['pid']) or \
             (it.get('domid') is not None and (h, _text(it['domid'])) in fixed['dom'])
-        (auto if own else ask_).append(it)
-    return auto, ask_
+        if not own:
+            new.append(it)
+        elif restarts_xapi(it) and ha is not None:
+            own_ask.append(it)
+        else:
+            auto.append(it)
+    return auto, own_ask, new
+
+
+def round2_stopped():
+    if _PENDING[0] is None:
+        return False
+    say(u'(stopped by %s: the second round is not started)' % _signame(_PENDING[0]))
+    return True
 
 
 def round2(ctx, eng, done, plan, ha):
     if eng.round2_done or not plan or eng.halt or eng.problems or eng.ha_pending or eng.unsettled() or eng.storage_open:
         return False
-    auto, more = round2_sets(eng, plan, ha)
+    if round2_stopped():
+        return False
+    auto, own_ask, new = round2_sets(eng, plan, ha)
     eng.round2_done = True
     m = done[-1].model
-    if more and not (_YES[0] or sys.stdin.isatty()):
-        more = []
-    if more:
-        say(u'')
-        say(u'These qualify now, and are no leftover of what this run fixed:')
-        for it in more:
-            say(u'   - %s' % describe_item(m, it))
-        if not answer(u'Apply these %d more change(s) too? [yes/no] ' % len(more)):
-            more = []
-    items = auto + more
+    if (own_ask or new) and not (_YES[0] or sys.stdin.isatty()):
+        own_ask, new = [], []
+    asked = own_ask + new
+    cycle = ha is not None and any(restarts_xapi(it) for it in asked)
+    if asked:
+        if own_ask:
+            say(u'')
+            say(u'These are leftovers of what this run fixed, and restart xapi while HA is on, so they are asked about '
+                u'too:')
+            for it in own_ask:
+                say(u'   - %s' % describe_item(m, it))
+        if new:
+            say(u'')
+            say(u'These qualify now, and are no leftover of what this run fixed:')
+            for it in new:
+                say(u'   - %s' % describe_item(m, it))
+        if cycle:
+            for line in wrap(ha_cycle_text(m), 92):
+                say(u'  %s' % line)
+        was = _STOP_NOTE[0]
+        _STOP_NOTE[0] = u'the second round will not start; answer the question to end the run'
+        lock_note(asking())
+        yes = answer(u'Apply these %d more change(s) too%s? [yes/no] '
+                     % (len(asked), u', with HA off and on again around the xapi restart(s)' if cycle else u''))
+        _STOP_NOTE[0] = was
+        lock_note('applying the changes (run %s)' % eng.run_id)
+        if not yes:
+            own_ask, new = [], []
+        if round2_stopped():
+            return False
+    items = auto + own_ask + new
     if not items:
         return False
+    mono = getattr(done[-1], 'mono', None)
+    if any(restarts_xapi(it) for it in items) and ha is not None and (mono is None or _now() - mono > APPLY_FRESH):
+        ha = round2_fresh_ha(ctx, ha)
+        if ha is None:
+            return False
+    lock_note('applying the changes (run %s, second round)' % eng.run_id)
     say(u'')
     step('Round 2: %d change(s) this run made possible%s' % (
-        len(auto), (', and %d more' % len(more)) if more else ''))
+        len(auto) + len(own_ask), (', and %d more' % len(new)) if new else ''))
     base = max([it['seq'] for it in eng.plan] or [0])
     for i, it in enumerate(items):
         it['seq'] = base + i + 1
         say(u'  %3d. %s' % (it['seq'], describe_item(m, it)))
-    eng.j.rec('round2', plan=items)
+    eng.ha = ha if ha is not None and any(restarts_xapi(it) for it in items) else None
+    eng.j.rec('round2', plan=items, ha=eng.ha.d if eng.ha is not None else None)
+    if eng.ha is not None:
+        eng.ha_touched = False
+        eng.ha_restored = False
     eng.plan = list(eng.plan) + items
     eng.note_siblings(items)
     eng.audits = done
-    eng.ha = None
     ctx.host_objs(m)
     _SETTLING[0] = False
+    _STOP_NOTE[0] = STOP_NOTE
     eng.gc_run_up(m, items)
     eng.run(items)
     return True
+
+
+def round2_fresh_ha(ctx, ha):
+    step('The pool was read more than %ds ago: its HA settings are read again before the second round' % APPLY_FRESH)
+    try:
+        ha2 = capture_ha(Model(pool_snapshot(ctx.api)))
+    except Exception as exc:
+        why = 'the pool\'s HA settings could not be read again (%s)' % _text(exc)
+    else:
+        if same_ha(ha, ha2):
+            return ha2
+        why = 'the pool\'s HA settings changed since they were shown'
+    warn('%s: the second round is not started; run this again for its changes' % why)
+    return None
 
 
 def finish(ctx, eng):
@@ -32238,6 +32825,21 @@ def run_holds(model, name):
     return out
 
 
+def run_ha_state(recs, run_dir):
+    ha_d = None
+    for r in recs:
+        if r.get('event') in ('open', 'round2', 'ha_capture') and isinstance(r.get('ha'), dict):
+            ha_d = r['ha']
+    if ha_d is None:
+        try:
+            ha_d = read_json(os.path.join(run_dir, 'ha.json'))
+        except (EnvironmentError, ValueError):
+            ha_d = None
+    offs = [i for i, r in enumerate(recs) if r.get('event') == 'ha_disable_begin']
+    ons = [i for i, r in enumerate(recs) if r.get('event') == 'ha_enabled']
+    return ha_d, bool(offs), bool(ons) and (not offs or ons[-1] > offs[-1])
+
+
 def ha_not_ours(recs, name, pool):
     if not any(r.get('event') == 'ha_marker' for r in recs):
         return None
@@ -32376,21 +32978,12 @@ def recover_run(opts, inv, name, path, recs, state):
             return 3
     unreadable = [r for r in recs if r.get('event') == 'unreadable']
     acts = collections.OrderedDict()
-    ha_d = None
     for r in recs:
         if r.get('event') == 'act_begin':
             acts[(r['host'], r['attempt'])] = None
         elif r.get('event') == 'act_end':
             acts[(r['host'], r['attempt'])] = r.get('state')
-        elif r.get('event') == 'open':
-            ha_d = r.get('ha')
-    if ha_d is None:
-        try:
-            ha_d = read_json(os.path.join(run_dir, 'ha.json'))
-        except (EnvironmentError, ValueError):
-            ha_d = None
-    ha_off = any(r.get('event') == 'ha_disable_begin' for r in recs)
-    ha_on = any(r.get('event') == 'ha_enabled' for r in recs)
+    ha_d, ha_off, ha_on = run_ha_state(recs, run_dir)
     if unreadable:
         warn('%d line(s) of the run record %s cannot be read: what they recorded is not known, so the hosts and the '
              'pool are asked for what this run left' % (len(unreadable), path))
