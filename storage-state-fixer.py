@@ -26,10 +26,11 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.19'
+VERSION = '2.20'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -312,15 +313,88 @@ def output_end():
     _OUTPUT[0] = None
 
 
-def _write(stream, text):
-    output_note(text)
-    data = (_text(text) + u'\n').encode('utf-8', 'replace')
+_OUT_LOCK = threading.RLock()
+_LIVE = [None]
+_COLOR = {}
+
+
+def is_tty(stream):
+    try:
+        return stream.isatty()
+    except (AttributeError, ValueError, EnvironmentError):
+        return False
+
+
+def color_on(stream):
+    key = id(stream)
+    if key not in _COLOR:
+        _COLOR[key] = (is_tty(stream) and not os.environ.get('NO_COLOR') and
+                       os.environ.get('TERM', 'dumb') not in ('', 'dumb'))
+    return _COLOR[key]
+
+
+ANSI = {'dim': u'\x1b[2m', 'phase': u'\x1b[1;36m', 'good': u'\x1b[32m', 'bad': u'\x1b[1;31m', 'warn': u'\x1b[33m',
+        'off': u'\x1b[0m'}
+PAINT_FEED = re.compile(u'^(\\d\\d:\\d\\d:\\d\\d)(  )(.*?)(?:( \\.{3,} )(\\S+)(.*))?$')
+PAINT_ROW = re.compile(u'^( +(?:\\d+|-) +)(fix|wait|look|unknown|note)( .*)$')
+GOOD_WORDS = ('ok', 'done')
+BAD_WORDS = ('FAILED', 'failed')
+
+
+def paint(line):
+    c = ANSI
+    if line.startswith(u'WARNING: '):
+        return c['warn'] + u'WARNING:' + c['off'] + line[8:]
+    if line.startswith(u'ERROR: '):
+        return c['bad'] + u'ERROR:' + c['off'] + line[6:]
+    m = PAINT_ROW.match(line)
+    if m:
+        tone = {'fix': 'good', 'wait': 'warn', 'look': 'bad', 'unknown': 'warn', 'note': 'dim'}[m.group(2)]
+        return m.group(1) + c[tone] + m.group(2) + c['off'] + m.group(3)
+    m = PAINT_FEED.match(line)
+    if not m:
+        return line
+    out = c['dim'] + m.group(1) + c['off'] + m.group(2)
+    body = m.group(3)
+    out += (c['phase'] + body + c['off']) if body.startswith(u'> ') else body
+    if m.group(4):
+        word = m.group(5)
+        tone = 'good' if word in GOOD_WORDS else 'bad' if word in BAD_WORDS else 'warn'
+        out += c['dim'] + m.group(4) + c['off'] + c[tone] + word + c['off'] + m.group(6)
+    return out
+
+
+def _put(stream, text, end=u'\n', pre=u''):
+    data = (pre + (paint(text) if text and color_on(stream) else text) + end).encode('utf-8', 'replace')
     out = getattr(stream, 'buffer', stream)
     try:
         out.write(data)
         out.flush()
     except (IOError, OSError, ValueError, RuntimeError):
         pass
+
+
+def live_break():
+    live = _LIVE[0]
+    if live is not None:
+        _LIVE[0] = None
+        _put(sys.stdout, u'', u'\n')
+
+
+def live_ok():
+    return is_tty(sys.stdout) and os.environ.get('TERM', 'dumb') not in ('', 'dumb')
+
+
+CLASS_CODE = re.compile(u'((?<!\\w)"[^"\\n]*"(?!\\w))| \\((?:see )?C[0-9]{2}(?:(?: ?/ ?|, then |, | and )C[0-9]{2})*\\)')
+
+
+def _write(stream, text):
+    text = _text(text)
+    output_note(text)
+    with _OUT_LOCK:
+        if stream is sys.stdout or is_tty(stream):
+            live_break()
+        _put(stream, text)
 
 
 def _log(level, text):
@@ -340,23 +414,179 @@ def _log(level, text):
         pass
 
 
+def plain(text):
+    return CLASS_CODE.sub(lambda m: m.group(1) or u'', _text(text))
+
+
 def say(text=u''):
-    _write(sys.stdout, _text(text))
+    _write(sys.stdout, plain(text))
     _log('info', text)
 
 
 def warn(text):
-    _write(sys.stderr, u'WARNING: ' + _text(text))
+    _write(sys.stderr, u'WARNING: ' + plain(text))
     _log('warning', text)
 
 
 def error(text):
-    _write(sys.stderr, u'ERROR: ' + _text(text))
+    _write(sys.stderr, u'ERROR: ' + plain(text))
     _log('err', text)
 
 
-def step(text):
-    say(time.strftime('[%H:%M:%S] ') + _text(text))
+FEED_COL = 72
+_WHO_W = [8]
+_HOST_NAMES = [[]]
+_HOST_SHOW = [{}]
+HAND_CMD = re.compile(u'\\bxe [a-z]+-[a-z]|\\btap-ctl |\\bsystemctl |\\bpython3? -c ')
+CUT_OK = (u'ok', u'done', u'note', u'written', u'wait', u'waiting')
+
+
+def cut_name(name):
+    name = _text(name or u'')
+    if u'.' in name and not re.match(u'^[0-9.]+$', name):
+        name = name.split(u'.')[0]
+    return name[:16]
+
+
+def first_label(name):
+    name = _text(name or u'')
+    return name.split(u'.')[0] if u'.' in name and not re.match(u'^[0-9.]+$', name) else name
+
+
+def short_name(name):
+    name = _text(name or u'')
+    return _HOST_SHOW[0].get(name) or cut_name(name)
+
+
+def set_host_names(hosts):
+    owners, labels = collections.defaultdict(set), collections.defaultdict(set)
+    for h in hosts:
+        for n in (h.get('name_label'), h.get('hostname')):
+            if n:
+                owners[cut_name(n)].add(h.get('uuid'))
+                labels[first_label(n)].add(h.get('uuid'))
+    show = {}
+    for h in hosts:
+        for n in (h.get('name_label'), h.get('hostname')):
+            n = _text(n or u'')
+            if n and len(owners[cut_name(n)]) > 1:
+                show[n] = first_label(n) if len(labels[first_label(n)]) == 1 else n
+            elif n:
+                show[n] = cut_name(n)
+    _HOST_SHOW[0] = show
+    _HOST_NAMES[0] = sorted(((n, s) for n, s in show.items() if s != n), key=lambda x: -len(x[0]))
+    _WHO_W[0] = max([8] + [len(short_name(h.get('name_label'))) for h in hosts])
+
+
+def short_hosts(text):
+    text = _text(text)
+    names = [x for x in _HOST_NAMES[0] if x[0] in text]
+    if not names:
+        return text
+    short = dict(names)
+    pat = u'((?<!\\w)"[^"\\n]*"(?!\\w))|(?<![\\w.@/:-])(%s)(?![\\w/-]|\\.[\\w-]|:/)' % u'|'.join(
+        re.escape(f) for f, s in names)
+    return re.sub(pat, lambda m: m.group(1) or short[m.group(2)], text)
+
+
+def cols(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in _text(text))
+
+
+def fit(text, width):
+    out, n = [], 0
+    for ch in _text(text):
+        n += 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+        if n > width:
+            break
+        out.append(ch)
+    return u''.join(out)
+
+
+def lead(left, status, extra=u''):
+    line = u'%s %s %s' % (left, u'.' * max(3, FEED_COL - len(left) - 1), status)
+    if extra:
+        line = u'%-*s  %s' % (FEED_COL + 5, line, extra)
+    return line.rstrip()
+
+
+def phase_text(text, status=None, extra=u'', t=None):
+    left = u'%s  > %s' % (t or time.strftime('%H:%M:%S'), _text(text))
+    return lead(left, status, extra) if status else left
+
+
+def phase(text, status=None, extra=u''):
+    say(phase_text(text, status, extra))
+
+
+def feed_left(num, who):
+    return u'%s  %-3s  %-*s  ' % (time.strftime('%H:%M:%S'), _text(num), _WHO_W[0], short_name(who))
+
+
+def feed(num, who, text, status=u'ok', extra=u'', why=u''):
+    left = feed_left(num, who)
+    say(lead(left + short_hosts(text), status, extra))
+    if why:
+        pad = u' ' * len(left)
+        why = plain(short_hosts(why))
+        lines = wrap(why, max(40, 100 - len(left)))
+        cut = len(lines) > 4 and _OUTPUT[0] is not None and status in CUT_OK and not HAND_CMD.search(why)
+        for line in lines[:3] if cut else lines:
+            say(pad + line)
+        if cut:
+            rest = u'\n'.join(pad + line for line in lines[3:])
+            output_note(rest)
+            _log('info', rest)
+            say(pad + u'(%d more lines in output.txt)' % (len(lines) - 3))
+
+
+def term_width():
+    try:
+        cols = shutil.get_terminal_size((100, 24)).columns
+    except (AttributeError, ValueError, OSError):
+        return 100
+    return max(40, cols) if cols > 0 else 100
+
+
+class Live(object):
+    def __init__(self, text):
+        self.text = _text(text)
+        self.t = time.strftime('%H:%M:%S')
+        self.over = False
+        self.started = False
+
+    def line(self, status, extra, width):
+        whole = phase_text(self.text, status, extra, self.t)
+        if cols(whole) <= width:
+            return whole
+        head = u'%s  > ' % self.t
+        tail = (u'  %s  %s' % (status, extra)).rstrip()
+        room = max(min(20, cols(self.text)), width - cols(head) - cols(tail))
+        text = self.text if cols(self.text) <= room else fit(self.text, max(0, room - 3)) + u'...'
+        return fit(head + text + tail, width)
+
+    def update(self, status, extra=u''):
+        with _OUT_LOCK:
+            if self.over:
+                return
+            if not live_ok():
+                if not self.started:
+                    self.started = True
+                    say(phase_text(self.text, None, u'', self.t) + u' ...')
+                return
+            line = self.line(status, extra, term_width() - 1)
+            if _LIVE[0] is not None and _LIVE[0] is not self:
+                live_break()
+            _LIVE[0] = self
+            _put(sys.stdout, line, u'\x1b[K', u'\r')
+
+    def done(self, status, extra=u''):
+        with _OUT_LOCK:
+            self.over = True
+            if _LIVE[0] is self:
+                _put(sys.stdout, u'', u'\x1b[K', u'\r')
+                _LIVE[0] = None
+            say(phase_text(self.text, status, extra))
 
 
 class Refused(Exception):
@@ -13217,7 +13447,7 @@ def host_gate(audit, href, opts, exclude=(), subject=None, outage=False):
             mine = sorted(u for u in subject['vdis'] if nbd_serves(audit, hv, u))
         if dead:
             notes.append('%d NBD connection(s) on port %d moved nothing for over %s: a dead export, which reads '
-                         'nothing (C25 ends it)' % (len(dead), NBD_PORT, format_age(limit)))
+                         'nothing (this tool ends such an export)' % (len(dead), NBD_PORT, format_age(limit)))
         if live > 0 and outage:
             notes.append('%d live NBD connection(s) are open on port %d (a backup is reading disks): xapi\'s restart '
                          'does not touch an export\'s data, which xapi-nbd reads from the tapdisk, and an export that '
@@ -14068,7 +14298,7 @@ def eval_clients(a, opts):
             t, hn, vmn, vmh, gone = max(rec['disks'].values())
             lines.append(u'%s: %d disk(s) of VMs running now, last %s, served by %s, of VM "%s" (on %s now%s)'
                          % (client_text(a, ip, rec['labels']), len(rec['disks']), xlog_time(t), hn, vmn, vmh,
-                            '; this VM is down now, C26' if gone else ''))
+                            '; this VM is down now' if gone else ''))
         out.append(ev(('ENV', 'live-export'), 'C17', REPORT, None, 'exports of the live disks of running VMs',
                       'in the last 24h, %d client(s) exported disks that VMs running now have attached, not snapshots '
                       'of them. '
@@ -14719,7 +14949,7 @@ def strip_note(item, hv, risk):
         return []
     item['strip_risk'] = risk
     return ['VDI %s carries sm-config host_%s, which nothing activated in the storage.db of %s backs, next to %s of a '
-            'live host: xapi\'s start-up here strips every host_ key of such a VDI, the live one too, so its C13 has to '
+            'live host: xapi\'s start-up here strips every host_ key of such a VDI, the live one too, so SM\'s own reset has to '
             'remove the stale one first' % (vu, hv.href, hv.name, ', '.join(live)) for vu, live in risk]
 
 
@@ -14808,7 +15038,7 @@ def stale_pause(a, opts, hv, row):
         if pp or pu or pw:
             return None, '; '.join(pp + pu + pw)
     return vu, ('tapdisk pid %s minor %s on %s is paused, but the pause is %s old and whoever asked for it is gone (%s): '
-                'no unpause is on its way, so a xapi restart next to it loses nothing (C12 judges the tapdisk itself)'
+                'no unpause is on its way, so a xapi restart next to it loses nothing (the paused tapdisk is judged on its own)'
                 % (row['pid'], row['minor'], hv.name, format_age(host_time(hv, a) - pauses[-1][0]), '; '.join(e)))
 
 
@@ -14899,7 +15129,7 @@ def eval_dom0_attached(a, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate, cls,
                                 'that would stop a plug of it meanwhile: one of the same disk would take the dead '
                                 'datapath over and lose its tapdisk to the teardown, one of a disk on another SR would '
                                 'be torn down with it. So the release reads that VBD again right before xapi\'s teardown '
-                                'and checks it after, and reports a plug it finds (C04 judges that VBD on its own)'
+                                'and checks it after, and reports a plug it finds (that VBD is judged on its own)'
                                 % (u, vbd['userdevice']))
                 continue
             route_only.append('dom0 VBD %s holds its device name (userdevice %s)%s: plugging it would land on this '
@@ -14944,7 +15174,7 @@ INERT_EFFECT = ('until then, a start or migration of a VM with this disk onto th
                 'storage.db and not marked leaked (xapi hands the new VBD that datapath\'s attach info, which names this '
                 'file; a leaked one is torn down through SM first, which removes the file, and the start goes ahead), '
                 'and once the datapath is gone a VM start there launches a tapdisk and then fails SM\'s backend-link '
-                'check, leaving that tapdisk running with no node (the next run reports it as C14); SM\'s pause of the '
+                'check, leaving that tapdisk running with no node (the next run reports it); SM\'s pause of the '
                 'VDI (a snapshot, a coalesce) answers False there, which can leave a host it paused before paused, so '
                 'run this tool again, which removes the file; SM\'s deactivate of the datapath unlinks the file')
 REMOVED_EFFECT = ('SM\'s teardown of the datapath, when it runs, reaches no tapdisk through it and still puts back the LV '
@@ -15426,7 +15656,7 @@ def paused_stale(a, opts, hv, vref, tap, attached_ok=False):
     alien = sorted(k for k in smc if k.startswith('host_') and k != 'host_' + hv.href)
     if alien:
         problems.append('it also carries %s: SM marks it activated on another host (a stale marker is cleared by '
-                        'SM\'s own reset first, see C13)' % ', '.join(alien))
+                        'SM\'s own reset first)' % ', '.join(alien))
     if sr is None or sr['type'] not in LVM_SR_TYPES + FILE_SR_TYPES or not is_cow(v, sr['type']):
         problems.append('a paused key is removed by this tool only for %s images on LVM and %s SRs'
                         % (COW_TEXT, '/'.join(FILE_SR_TYPES)))
@@ -15752,8 +15982,8 @@ def driver_left(a, hv, sr, vdi, sr_type):
         elif stray:
             evidence.append('no LINSTOR volume name is known for it, and DRBD resource(s) %s on %s are in no SM map, so '
                             'one of them may be its volume. None is opened through what is removed here (a tapdisk or '
-                            'phy link would name it), and each is judged on its own (C29 when LINSTOR no longer has it, '
-                            'C30 when it does)' % (', '.join(stray[:3]), hv.name))
+                            'phy link would name it), and each is judged on its own (as an orphan DRBD resource when LINSTOR no '
+                            'longer has it, as a LINSTOR volume with no VDI when it does)' % (', '.join(stray[:3]), hv.name))
         else:
             evidence.append('no LINSTOR volume name is known for it, but every DRBD volume on %s is another disk\'s in '
                             'SM\'s map, so none of them is its volume' % hv.name)
@@ -16498,7 +16728,7 @@ def eval_guest_dp(a, opts, hv, dp, cl, sr, vdi, st):
                             'other disk(s) (C22); no tapdisk serves this VDI, so its teardown does not touch that domain'
                             % (domid, (xrec or {}).get('state'), ', '.join(str(p) for p in pin_pids)))
         else:
-            problems.append('domain %s is dying and cannot finish (a zombie, see C22)%s'
+            problems.append('domain %s is dying and cannot finish (a zombie)%s'
                             % (domid, (': tapdisk pid %s still maps its ring' % ', '.join(str(r['pid']) for r in pins))
                                       if pins else ''))
     elif ds == 'present' and not running:
@@ -16918,7 +17148,7 @@ def guest_db_route(a, opts, hv, dp, cl, sr, vdi, st, vref, sr_type, domid, key, 
     elif tag is not None and live:
         evidence.append('SM marks it activated on this host (sm-config host_%s=%s) next to %s of a live host: SM\'s pause '
                         'of the disk calls this host too, and xapi\'s start-up here strips every host_ key of it once no '
-                        'datapath here holds it activated, the live one too; its C13 (SM\'s own reset, with is_open '
+                        'datapath here holds it activated, the live one too; SM\'s own reset of it (with is_open '
                         'answering False here) removes the stale key first, before anything else changes'
                         % (hv.href, tag, ', '.join(live)))
     elif tag is not None:
@@ -17478,7 +17708,7 @@ def eval_vbd(a, opts, vbd, vm, vdi):
         problems.append('the VDI carries sm-config relinking (see C09): the GC pauses and refreshes its tapdisk to '
                         'relink it, and a deactivate would race that')
     if 'activating' in smc:
-        soft.append('the VDI carries sm-config activating: an activation of it is in progress (or see C10)')
+        soft.append('the VDI carries sm-config activating: an activation of it is in progress (or a failed one left the key)')
     td_why = td_later = None
     if vbd['currently_attached']:
         td_why, td_later = shared_teardown(m, vbd['VDI'], href, skip=(vbd['uuid'],), a=a, notes=evidence,
@@ -17582,7 +17812,7 @@ def eval_vbd(a, opts, vbd, vm, vdi):
                        'this one has run is not known')
                 dead = [c for c in nbd_open(hv.nbd_conns) if nbd_stale(c, int(opts.stuck_export_age * 1000))]
                 if dead:
-                    how += ('; %d of its connections have moved nothing for over %s, a dead export that C25 ends'
+                    how += ('; %d of its connections have moved nothing for over %s, a dead export, which this tool ends'
                             % (len(dead), format_age(opts.stuck_export_age)))
             txt = '%s (pid %d, %s) holds %s' % (h['comm'], h['pid'], how, ', '.join(x['target'] for x in exp[0][1]))
             job = holder_job(h)
@@ -17672,7 +17902,7 @@ def eval_vbd(a, opts, vbd, vm, vdi):
     if vbd['currently_attached'] and mydp and hv.claim is not None:
         others = sorted(set((c[0], c[1]) for c in hv.claim.get(mydp, []) if c[1] != vdi['uuid']))
         if others:
-            evidence.append('%s has a dead duplicate in storage.db (C01/C02, VDI %s on SR %s): xapi\'s teardown of '
+            evidence.append('%s has a dead duplicate in storage.db (VDI %s on SR %s): xapi\'s teardown of '
                             'the name acts on every SR, so the unplug would fail on it on this SR and tear it down '
                             'through SM on another; it is released only once that is removed'
                             % (mydp, others[0][1], others[0][0]))
@@ -17881,7 +18111,7 @@ def flag_common(a, vref, v, key):
     hosts_ = [k for k in smc if k.startswith('host_')]
     if hosts_:
         problems.append('it also carries %s: a disk marked activated is left alone until that marker is gone (a stale '
-                        'one is cleared by SM\'s own reset, see C13)' % ', '.join(hosts_))
+                        'one is cleared by SM\'s own reset)' % ', '.join(hosts_))
     others = [k for k in ('paused', 'relinking', 'activating') if k != key and k in smc and
               set([key, k]) != set(['activating', 'relinking'])]
     if others:
@@ -18295,8 +18525,8 @@ def eval_paused_key(a, opts, vref, v):
                                                                   for t in busy[:4]) if busy else 'none'))
     if paused_taps:
         evidence.append('paused tapdisk(s): %s' % ', '.join('%s pid %s' % (n, r['pid']) for n, r in paused_taps))
-        return ev(k, 'C11', REPORT, None, title, 'a tapdisk is paused for it (see C12, which says whether whoever '
-                  'paused it is still there)', evidence)
+        return ev(k, 'C11', REPORT, None, title, 'a tapdisk is paused for it (the finding of that tapdisk says whether '
+                  'whoever paused it is still there)', evidence)
     if unknown:
         return ev(k, 'C11', UNKNOWN, None, title, 'tapdisks on %s not read' % ', '.join(unknown), evidence)
     sr = m.srs.get(v['SR'])
@@ -18615,7 +18845,7 @@ def eval_marker(a, opts, vref, v, key):
                             'under the same locks' % (why, 'C11' if flag == 'paused' else 'C10',
                                                       '; '.join(fe[:3]) or 'nothing works on the disk'))
     if 'relinking' in smc:
-        evidence.append('it also carries relinking, which SM\'s reset leaves alone (C09 judges it)')
+        evidence.append('it also carries relinking, which SM\'s reset leaves alone (it is judged on its own)')
     if v.get('current_operations'):
         waits.append('the VDI has %s in progress' % ', '.join(sorted(set(v['current_operations'].values()))))
     direct = sorted(x for x in stale if isopen_direct(a, vref, x))
@@ -19328,8 +19558,8 @@ def eval_taps(a, opts):
         if errs:
             out.append(ev(('C16', 'errors', hv.uuid), 'C16', INFO, hv.uuid, 'C16 storage.db errors on %s' % hv.name,
                           '%d past storage errors are recorded; never edited' % errs,
-                          roll=('past storage errors recorded in storage.db (never edited)', '%s %d' % (hv.name, errs),
-                                None)))
+                          roll=('past storage errors recorded in storage.db (never edited)',
+                                '%s: %d error(s)' % (hv.name, errs), None)))
     return out
 
 
@@ -19995,7 +20225,7 @@ def lv_forget_proof(a, hv, sr, vdi, want, held=False, plan=None):
                 elif ov and (sum(orc) or in_use_here(a, hv, ov)) and dps and not held:
                     plan['after_refresh'].append([ov, dps, n])
                     evidence.append('%s on %s: SM there counts or uses VDI %s, so this device is first removed by '
-                                    'the C03 fix of its datapath %s (the relink before its refresh), in this run, and '
+                                    'the fix of its datapath %s (the relink before its refresh), in this run, and '
                                     'its count is dropped after that' % (dev_text(n, r), hv.name, ov, ', '.join(dps)))
                 elif ov and (sum(orc) or in_use_here(a, hv, ov)):
                     problems.append('%s on %s, and SM counts or uses VDI %s there, so this tool does not remove the '
@@ -20134,7 +20364,7 @@ def eval_lvrefs(a, opts):
                                   'cleanupLockAndRefcount), the call SM\'s GC makes on every host when it deletes an LV'
                                   % (hv.name, 'its stale device-mapper device %s is removed through SM first, then '
                                      % ', '.join(fplan['drop']) if fplan['drop'] else
-                                     'once the C03 fix of the datapath of VDI %s has removed its stale device-mapper '
+                                     'once the fix of the datapath of VDI %s has removed its stale device-mapper '
                                      'device %s (the relink before that disk\'s refresh), '
                                      % (fplan['after_refresh'][0][0], fplan['after_refresh'][0][2])
                                      if fplan['after_refresh'] else ''))
@@ -20204,15 +20434,15 @@ def eval_lvrefs(a, opts):
 def lvdev_covered(a, hv, sr, n, r):
     unread = [x for x, v in (('SM\'s LV activation counts', hv.smrefs), ('storage.db', hv.claim)) if v is None]
     if unread:
-        return 'unknown', ('whether C16 or C03 judge it is not established: %s on %s %s not read'
+        return 'unknown', ('whether it is a leftover or held by a datapath is not established: %s on %s %s not read'
                            % (' and '.join(unread), hv.name, 'was' if len(unread) == 1 else 'were'))
     vu = lv_vdi_of(n)
     if vu and not n.endswith('.cbtlog') and vu in (hv.smrefs.get('lvm-' + sr) or {}):
-        return 'covered', 'its name is that of an LV whose activation SM on %s counts (C16 or C03 judges it)' % hv.name
+        return 'covered', 'its name is that of an LV whose activation SM on %s counts (that is judged on its own)' % hv.name
     xv = lv_vdi_of(r['owner']) if r.get('owner') else None
     if xv and not r['owner'].endswith('.cbtlog') and any(
             GUEST_DP_RE.match(dp) and any(c[0] == sr and c[1] == xv for c in cl) for dp, cl in hv.claim.items()):
-        return 'covered', 'it holds the LV of VDI %s, whose datapath on %s C03 judges' % (xv, hv.name)
+        return 'covered', 'it holds the LV of VDI %s, whose datapath on %s is judged on its own' % (xv, hv.name)
     return None, None
 
 
@@ -20616,7 +20846,7 @@ def eval_paused_tap(a, opts, hv, row):
     if health['kind'] in ('deadring', 'wedged', 'closing'):
         problems.append('it is not unpaused by this tool: %s%s' % (
             '; '.join(hv.health_text(row, health)) or health['kind'],
-            '. Whether it is ended is judged by the C03 of its leaked datapath %s' % ', '.join(own_dps)
+            '. Whether it is ended is judged by the finding of its leaked datapath %s' % ', '.join(own_dps)
             if own_dps else ''))
     ob = orphan_block(a, sr['uuid'], vref) if sr else None
     if ob:
@@ -20934,7 +21164,7 @@ def eval_gc(a, opts):
             mm = RE_COALESCE_VDI.search(r.get('error') or '')
             loop = [u for u in sorted(looping) if mm and u.startswith(mm.group(1))]
             if loop:
-                why.append('the leaf-coalesce of VDI %s keeps giving up (its own C19 line says why, and what to do)'
+                why.append('the leaf-coalesce of VDI %s keeps giving up (its own garbage collector finding says why, and what to do)'
                            % loop[0])
             hits = [s for s in (hv.smlog or {}).get('snaps') or [] if mm and s[1].startswith(mm.group(1)) and
                     not (len(s) > 2 and s[2])]
@@ -23360,7 +23590,7 @@ def retag_notes(final, audits):
                 'the xapi restart on %s re-marks VDI %s activated there (sm-config host_%s), because its storage.db '
                 'still holds datapath(s) %s of it Activated: xapi\'s start-up adds that key for every disk a datapath '
                 'there holds activated%s' % (hv.name, vu, href, ', '.join(fc[vu]['dps']),
-                                             ' (%s: a leaked datapath this run does not remove, see its C03)'
+                                             ' (%s: a leaked datapath this run does not remove, see its finding)'
                                              % ', '.join(leaked) if leaked else '')]
 
 
@@ -23380,8 +23610,8 @@ def dependencies(final, audits):
                 continue
             e['verdict'], e['item'] = WAIT, None
             e['reason'] = ('VDI %s carries sm-config %s, which nothing activated on that host backs, next to %s of a live '
-                           'host: xapi\'s start-up there strips every host_ key of it, the live one too, and its C13, '
-                           'which would remove the stale one first, does not in this run (C13: %s)'
+                           'host: xapi\'s start-up there strips every host_ key of it, the live one too, and the fix '
+                           'of the stale key, which would remove it first, does not run in this run (that finding: %s)'
                            % (vu, hkey, ', '.join(live), ('%s - %s' % (c13['verdict'], c13['reason'])) if c13 else
                               'not judged'))
             break
@@ -23476,7 +23706,7 @@ def dependencies(final, audits):
             e['verdict'] = first['verdict'] if first is not None and first['verdict'] in (WAIT, UNKNOWN) else REPORT
             e['item'] = None
             e['reason'] = ('device-mapper device %s of it on its host holds the LV of VDI %s under this old name, and '
-                           'the C03 fix of that disk\'s datapath %s, whose relink removes it, does not run in this '
+                           'the fix of that disk\'s datapath %s, whose relink removes it, does not run in this '
                            'run (%s)' % (n, ov, ', '.join(dps), ('%s: %s' % (first['verdict'], first['reason']))
                                          if first is not None else 'not judged'))
             break
@@ -23611,8 +23841,8 @@ def paused_text(h, rows):
     return ('URGENT: tapdisk(s) %s on %s became paused while its xapi was stopped. An SM pause (a snapshot or a GC '
             'leaf-coalesce) reached the host as xapi went down, and SM\'s unpause could not reach it; SM does not '
             'send it again, so the disk stays frozen until it is unpaused. Nothing else is changed in this run. Run '
-            'this tool again once SM is quiet there: it reports the tapdisk as C12 and, once nothing else holds the '
-            'pause, unpauses it and removes the stale paused key itself (C12, then C11). By hand, the way SM does it: %s'
+            'this tool again once SM is quiet there: it reports the paused tapdisk and, once nothing else holds the '
+            'pause, unpauses it and removes the stale paused key itself. By hand, the way SM does it: %s'
             % (', '.join('pid %s minor %s (%s, %s)' % (r.get('pid'), r.get('minor'), tap_state_text(r.get('state')),
                                                        r.get('path')) for r in rows[:4]), h.name,
                ' | '.join(how) if how else 'xe host-call-plugin plugin=tapdisk-pause fn=unpause with its sr_uuid and '
@@ -24414,7 +24644,80 @@ def collect_probes(ctx, a, only=None):
         a.probes[(job[0], job[1])] = val if st == 'ok' else 'probe failed: %s' % _text(val)
 
 
+_PROGRESS = [None]
+
+
+class PoolRead(object):
+    def __init__(self, label):
+        self.live = Live(label)
+        self.t0 = _now()
+        self.lock = threading.Lock()
+        self.stage, self.want, self.got, self.names = None, [], set(), {}
+        self.live.update(u'reading xapi')
+
+    def hosts(self, stage, targets):
+        with self.lock:
+            self.stage = stage
+            self.want = [h.uuid for h in targets]
+            self.got = set()
+            seen = collections.Counter(short_name(h.name) for h in targets)
+            self.names.update((h.uuid, short_name(h.name) if seen[short_name(h.name)] == 1 else _text(h.name))
+                              for h in targets)
+        self.show()
+
+    def tick(self, h):
+        with self.lock:
+            self.got.add(h.uuid)
+        self.show()
+
+    def note(self, text):
+        self.live.update(text)
+
+    def show(self):
+        with self.lock:
+            left = [self.names.get(u, u) for u in self.want if u not in self.got]
+            status = u'%d of %d hosts' % (len(self.want) - len(left), len(self.want))
+            more = (u' and %d more' % (len(left) - 4)) if len(left) > 4 else u''
+            extra = (u'%swaiting on %s%s' % (u'pass 2, ' if self.stage == 'r2' else u'', u', '.join(left[:4]), more)
+                     if left else u'')
+            self.live.update(status, extra)
+
+    def end(self, a):
+        errors = getattr(a, 'errors', None) or {}
+        n = len(set(getattr(a, 'facts', None) or {}) | set(errors))
+        took = u'%ds' % int(round(_now() - self.t0))
+        if errors:
+            bad = sorted(set(self.names.get(u, short_name(u)) for u in errors))
+            self.live.done(u'partial', u'%d host(s), %s, not read: %s%s' % (
+                n, took, u', '.join(bad[:4]), (u' and %d more' % (len(bad) - 4)) if len(bad) > 4 else u''))
+        else:
+            self.live.done(u'ok', (u'%d host%s, %s' % (n, u'' if n == 1 else u's', took)) if n else took)
+
+
+def read_pool(ctx, label, n, **kw):
+    pr = PoolRead(label)
+    _PROGRESS[0] = pr
+    try:
+        a = collect_audit(ctx, n, **kw)
+    except (Interrupted, KeyboardInterrupt):
+        _PROGRESS[0] = None
+        pr.live.done(u'stopped')
+        raise
+    except BaseException as exc:
+        _PROGRESS[0] = None
+        pr.live.done(u'FAILED', first_clause(_text(exc) or exc.__class__.__name__, 50))
+        raise
+    _PROGRESS[0] = None
+    hosts = getattr(getattr(a, 'model', None), 'hosts', None)
+    if isinstance(hosts, dict):
+        set_host_names(list(hosts.values()))
+    pr.end(a)
+    return a
+
+
 def collect_audit(ctx, n, first=False, only_hosts=None, probes=True, smlog=True, caps=False, xlog=True):
+    pr = _PROGRESS[0]
+    _PROGRESS[0] = None
     opts = ctx.opts
     a = Audit(n)
     a.gc_held = frozenset(getattr(ctx, 'gc_held', None) or ())
@@ -24439,7 +24742,11 @@ def collect_audit(ctx, n, first=False, only_hosts=None, probes=True, smlog=True,
                                                    'roots': sr_roots(a.model, h.ref), 'linstor': lin})
         finally:
             took['round1'][h.uuid] = round(_now() - t1, 2)
+            if pr is not None:
+                pr.tick(h)
     m1 = _now()
+    if pr is not None:
+        pr.hosts('r1', targets)
     for h, (st, val) in parallel(round1, targets):
         if st == 'ok' and isinstance(val, dict):
             took['facts1'][h.uuid] = val.pop('took', None)
@@ -24515,7 +24822,11 @@ def collect_audit(ctx, n, first=False, only_hosts=None, probes=True, smlog=True,
             return ctx.transport.call(h, 'facts', args)
         finally:
             took['round2'][h.uuid] = round(_now() - t2, 2)
+            if pr is not None:
+                pr.tick(h)
     m2 = _now()
+    if pr is not None:
+        pr.hosts('r2', [h for h in targets if h.uuid in a.facts])
     for h, (st, val) in parallel(round2, [h for h in targets if h.uuid in a.facts]):
         if st == 'ok' and isinstance(val, dict):
             took['facts2'][h.uuid] = val.pop('took', None)
@@ -24581,6 +24892,8 @@ def collect_audit(ctx, n, first=False, only_hosts=None, probes=True, smlog=True,
     took['r2'] = round(_now() - m2, 2)
     m2 = _now()
     if probes:
+        if pr is not None:
+            pr.note(u'checking disks')
         collect_probes(ctx, a)
     a.t, a.mono = time.time(), _now()
     took['probes'] = round(a.mono - m2, 2)
@@ -24595,27 +24908,26 @@ SECTIONS = ((FIX, u'to fix', u'Can be fixed:'),
             (INFO, u'notes', u'Notes:'))
 
 
-def print_findings(ctx, final, plan, title=u'Findings', after=False):
+def findings_lines(final, plan, title=u'Findings', after=False):
     planned = set(id(it) for it in plan or [])
     shown = [e for e in final if not (e['verdict'] == FIX and id(e.get('item')) in planned)]
-    say(u'')
-    say(u'== %s ==' % title)
+    out = [u'', u'== %s ==' % title]
     if not final:
-        say(u'  Nothing found: every check came back clean.')
-        return
+        out.append(u'  Nothing found: every check came back clean.')
+        return out
     counts = collections.Counter(e['verdict'] for e in final)
-    say(u'  %s%s' % (u', '.join(u'%d %s' % (counts[v], word) for v, word, head in SECTIONS if counts.get(v)),
-                     u' (the fixes are listed under Changes)' if len(shown) < len(final) else u''))
+    out.append(u'  %s%s' % (u', '.join(u'%d %s' % (counts[v], word) for v, word, head in SECTIONS if counts.get(v)),
+                            u' (the fixes are listed under Changes)' if len(shown) < len(final) else u''))
     for verdict, word, head in SECTIONS:
         group = [e for e in shown if e['verdict'] == verdict]
         if group:
             if verdict == FIX:
                 head = (u'Would be fixed by running this again:' if after else
                         u'Can be fixed, but not among the changes below:')
-            say(u'')
-            say(u'  %s' % head)
-            for line in finding_lines(group):
-                say(line)
+            out.append(u'')
+            out.append(u'  %s' % head)
+            out.extend(finding_lines(group))
+    return out
 
 
 def bare_title(e):
@@ -24905,7 +25217,7 @@ def describe_item(model, it):
                     u'remove its stale device-mapper device %s through SM (on-slave deactivateNoRefcount), then '
                     % u', '.join(it['lv'].get('drop')) if it['lv'].get('drop') else u'',
                     ' '.join(str(x) for x in it['lv'].get('refcount') or []), it['vdi'], hn,
-                    u', once the C03 fix of VDI %s has removed its device-mapper device %s'
+                    u', once the datapath fix of VDI %s has removed its device-mapper device %s'
                     % (it['after_refresh'][0][0], it['after_refresh'][0][2]) if it.get('after_refresh') else u''))
     if a == 'lv-device':
         d = it['dev']
@@ -24920,7 +25232,7 @@ def describe_item(model, it):
                 u'them%s%s' % (', '.join(it['stale']), vdi_text(model, it['vdi']),
                                (u'; it keeps %s, whose host serves the disk' % ', '.join(it['keep']))
                                if it.get('keep') else u'',
-                               (u'; the stale sm-config %s, proven stale as C11/C10 would, is removed with it'
+                               (u'; the stale sm-config %s, proven stale by the same checks as a stale paused or activating key, is removed with it'
                                 % ', '.join(it['clear'])) if it.get('clear') else u''))
     if a == 'reset-marker':
         return (u'remove sm-config %s from VDI %s through SM\'s own reset (resetvdis.reset_vdi on the SR master, which '
@@ -24928,7 +25240,7 @@ def describe_item(model, it):
                 u'the SR\'s SR and GC locks on its master (the GC held off)%s'
                 % (', '.join(it['stale']), vdi_text(model, it['vdi']), 'that host' if len(it['stale']) == 1 else
                    'those hosts', (u'; it keeps %s, whose host serves the disk' % ', '.join(it['keep']))
-                   if it.get('keep') else u'', (u'; the stale sm-config %s, proven stale as C11/C10 would, is removed '
+                   if it.get('keep') else u'', (u'; the stale sm-config %s, proven stale by the same checks as a stale paused or activating key, is removed '
                                                 u'first under the same locks (SM 25.1\'s reset fails when it has a flag '
                                                 u'to clear)' % ', '.join(it['clear'])) if it.get('clear') else u''))
     if a == 'remove-key':
@@ -24983,18 +25295,17 @@ def describe_item(model, it):
     return canon(it)
 
 
-def print_plan(ctx, audit, plan, ha):
+def plan_lines(ctx, audit, plan, ha):
     model = audit.model
-    say(u'')
-    say(u'== Changes ==')
+    out = [u'', u'== Changes ==']
     if not plan:
-        say(u'  None.')
-        return
+        out.append(u'  None.')
+        return out
     for code, label in PHASES:
         items = [it for it in plan if it['phase'] == code]
         if not items:
             continue
-        say(u'  %s:' % label)
+        out.append(u'  %s:' % label)
         for it in items:
             txt = describe_item(model, it)
             if it.get('after_resync'):
@@ -25005,10 +25316,389 @@ def print_plan(ctx, audit, plan, ha):
                     format_age(ctx.opts.wait), model.name_host(model.host_by_uuid.get(it.get('host'))),
                     it['later'][0] + (u'; and %d more' % (len(it['later']) - 1) if len(it['later']) > 1 else u''))
             for i, line in enumerate(wrap(txt, 92)):
-                say((u'   %3d. %s' % (it['seq'], line)) if i == 0 else (u'        %s' % line))
+                out.append((u'   %3d. %s' % (it['seq'], line)) if i == 0 else (u'        %s' % line))
     if ha is not None and any(restarts_xapi(it) for it in plan):
         for line in wrap(ha_cycle_text(model), 92):
-            say(u'  %s' % line)
+            out.append(u'  %s' % line)
+    return out
+
+
+ROW_ACTION = ((FIX, u'fix'), (UNKNOWN, u'unknown'), (WAIT, u'wait'), (REPORT, u'look'), (INFO, u'note'))
+RESULT_WORDS = {'fixed': u'ok', 'already-fixed': u'ok', 'skipped': u'skipped', 'failed': u'FAILED', 'partial': u'partial',
+                'written': u'written', 'unverified': u'unverified', 'not-attempted': u'not-tried'}
+CLASS_PLURAL = {
+    'C01': 'dom0 datapaths with a duplicate', 'C02': 'dom0 datapaths', 'C03': 'guest datapaths',
+    'C04': 'dom0 VBDs on unused disks', 'C05': 'dom0 VBDs on VM disks', 'C06': 'dom0 VBDs in use',
+    'C08': 'GC abort flags', 'C09': 'relinking keys', 'C10': 'activating keys', 'C11': 'paused keys',
+    'C12': 'paused tapdisks', 'C13': 'host_ markers', 'C14': 'tapdisks with no backend node',
+    'C15': 'tapdisks not answering', 'C16': 'leftovers', 'C17': 'backup and export notes', 'C18': 'environment notes',
+    'C19': 'GC findings', 'C20': 'backend nodes on another disk\'s tapdisk', 'C21': 'tapdisks in an odd state',
+    'C22': 'dying domains', 'C23': 'disk chain findings', 'C24': 'stuck operations', 'C25': 'dead NBD exports',
+    'C26': 'VMs recorded running with no domain', 'C27': 'held HA priorities', 'C28': 'VM disks with no tapdisk',
+    'C29': 'orphan DRBD resources', 'C30': 'LINSTOR volumes with no VDI', 'C31': 'LINSTOR resources stuck in a delete',
+    'C32': 'LINSTOR satellites with a stale cache', 'C33': 'orphan receiving domains',
+    'C34': 'receiving domains under a temporary id', 'C35': 'xenopsd records with no domain'}
+UUID_ANY = re.compile(UUID_PAT)
+ITEM_W = 32
+CLAUSE_CUTS = (u': ', u'; ', u'. ', u', so ')
+LABEL_CUTS = CLAUSE_CUTS + (u', and ', u', which ', u', but ', u', while ')
+WHY_W = 100
+
+
+def short_uuids(text):
+    return UUID_ANY.sub(lambda m: m.group(0)[:8], _text(text))
+
+
+def clause_cut(t, cuts=CLAUSE_CUTS):
+    depth, quoted = 0, False
+    for i, ch in enumerate(t):
+        if ch == u'"':
+            quoted = not quoted
+        elif ch == u'(' and not quoted:
+            depth += 1
+        elif ch == u')' and not quoted:
+            depth = max(0, depth - 1)
+        elif i and not depth and not quoted and any(t.startswith(sep, i) for sep in cuts):
+            return i
+    return len(t)
+
+
+def first_clause(text, limit=60, cuts=CLAUSE_CUTS):
+    t = short_uuids(text).strip()
+    t = t[:clause_cut(t, cuts)].strip().rstrip(u',.:;')
+    if len(t) > limit:
+        t = re.sub(u' \\([^()]*\\)', u'', t)
+    if len(t) > limit:
+        t = t[:limit].rsplit(u' ', 1)[0].rstrip(u',.:;') + u'...'
+    return t
+
+
+def head_rest(text, limit=48):
+    full = _text(text).strip()
+    cut = clause_cut(full, LABEL_CUTS)
+    head, rest = full[:cut].strip().rstrip(u',.:;'), full[cut:].strip().lstrip(u',.:;').strip()
+    if len(short_uuids(head)) > limit:
+        inner = re.findall(u' \\(([^()]*)\\)', head)
+        head = re.sub(u' \\([^()]*\\)', u'', head)
+        rest = u'; '.join(inner + ([rest] if rest else []))
+    if len(short_uuids(head)) > limit:
+        return first_clause(full, limit), full
+    return short_uuids(head), rest
+
+
+def num_list(nums):
+    nums = sorted(set(int(n) for n in nums))
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(u'%d' % nums[i] if i == j else u'%d-%d' % (nums[i], nums[j]))
+        i = j + 1
+    return u', '.join(out)
+
+
+def host_label(model, hu):
+    if not hu:
+        return u'pool'
+    ref = model.host_by_uuid.get(hu) if model is not None else None
+    return short_name(model.hosts[ref]['name_label'] if ref is not None and ref in model.hosts else hu)
+
+
+def label_counts(model, kind):
+    try:
+        cache = model.__dict__.setdefault('label_counts', {})
+        if kind not in cache:
+            cache[kind] = collections.Counter(_text(r.get('name_label')) for r in getattr(model, kind).values()
+                                              if not r.get('is_a_snapshot'))
+        return cache[kind]
+    except (AttributeError, TypeError):
+        return collections.Counter()
+
+
+def disk_label(model, vu):
+    ref = model.vdi_by_uuid.get(vu) if model is not None and vu else None
+    name = model.vdis[ref].get('name_label') if ref is not None and ref in model.vdis else None
+    if name and (label_counts(model, 'vdis')[_text(name)] > 1 or model.vdis[ref].get('is_a_snapshot')):
+        return u'"%s" (%s)' % (name, _text(vu)[:8])
+    return (u'"%s"' % name) if name else (u'disk %s' % _text(vu)[:8]) if vu else u'a disk'
+
+
+def vm_label(model, vmu):
+    vms = [v for v in model.vms.values() if v['uuid'] == vmu] if model is not None and vmu else []
+    return (u'VM "%s"' % vms[0]['name_label']) if vms else (u'VM %s' % _text(vmu)[:8])
+
+
+def sr_label(model, sru):
+    ref = model.sr_by_uuid.get(sru) if model is not None and sru else None
+    if ref is None or ref not in model.srs:
+        return _text(sru)[:8]
+    name = model.srs[ref]['name_label']
+    if label_counts(model, 'srs')[_text(name)] > 1:
+        return u'"%s" (%s)' % (name, _text(sru)[:8])
+    return u'"%s"' % name
+
+
+def short_item(model, it):
+    a = it.get('action')
+    disk = disk_label(model, it.get('vdi'))
+    if a == 'storage-db':
+        return u'storage.db %s' % it.get('dp')
+    if a in ('dp-destroy', 'dp0-destroy'):
+        return u'datapath %s' % it.get('dp')
+    if a == 'release-vbd':
+        return u'dom0 VBD of %s' % disk
+    if a in ('remove-key', 'reset-marker'):
+        return u'%s key of %s' % (it.get('key') or u'stale', disk)
+    if a == 'unlink-abort':
+        return u'GC abort flag of %s' % sr_label(model, it.get('sr'))
+    if a == 'unpause':
+        return u'paused tapdisk %s of %s' % (it.get('pid'), disk)
+    if a == 'tap-free':
+        return u'tap minor %s' % it.get('minor')
+    if a == 'tap-end':
+        return u'tapdisk %s (minor %s)' % (it.get('pid'), it.get('minor'))
+    if a in ('lv-deactivate', 'lv-forget'):
+        return u'LV of %s' % disk
+    if a == 'lv-device':
+        return u'dm device %s' % (it.get('dev') or {}).get('name')
+    if a == 'nbd-end':
+        return u'NBD export(s)'
+    if a == 'ha-release':
+        return u'HA priority of %s' % vm_label(model, it.get('vm'))
+    if a == 'sm-teardown':
+        return u'SM leftovers of %s' % disk
+    if a == 'ctl-clean':
+        return u'files of dead tapdisk %s' % it.get('pid')
+    if a == 'attach-clean':
+        return u'.attach_info of %s' % disk
+    if a == 'dps-forget':
+        return u'storage-dps %s' % it.get('name')
+    if a == 'drbd-down':
+        return u'DRBD resource %s' % it.get('res')
+    if a == 'linstor-delete':
+        return u'LINSTOR %s on %s' % (it.get('res'), it.get('node'))
+    if a == 'satellite-restart':
+        return u'LINSTOR satellite'
+    if a == 'domain-remove':
+        return u'receiving domain %s of %s' % (it.get('domid'), vm_label(model, it.get('vm')))
+    if a == 'xenops-remove':
+        return u'xenopsd record of %s' % vm_label(model, it.get('vm'))
+    if a in ('resync', 'adopt'):
+        return u'%s, domain %s' % (vm_label(model, it.get('vm')), it.get('domid'))
+    if a == 'end-closed':
+        return u'closed tapdisk %s (minor %s)' % (it.get('pid'), it.get('minor'))
+    if a == 'end-orphan':
+        return u'orphan tapdisk %s of %s' % (it.get('pid'), disk)
+    return _text(a or u'change')
+
+
+def row_text(text, host, dups=()):
+    t = short_hosts(short_uuids(_text(text)))
+    if host and host != u'pool':
+        t = re.sub(u'^%s(?:: | |$)|,? on %s(?![\\w.-])' % (re.escape(host), re.escape(host)), u'', t)
+    t = re.sub(u'(?:VDI )?\\b[0-9a-f]{8} ("([^"]*)")', lambda m: m.group(0) if m.group(2) in dups else m.group(1), t)
+    return t.strip().strip(u',').strip()
+
+
+def row_item(e, host, dups=()):
+    return row_text(bare_title(e), host, dups)
+
+
+def roll_member(roll, host, dups=()):
+    t = row_text(roll[1] or u'', host, dups)
+    if not t and len(roll) > 2 and roll[2] and short_name(roll[2]) != host:
+        t = row_text(roll[2], host, dups)
+    return t
+
+
+def report_rows(model, final, plan):
+    planned = dict((id(it), it) for it in plan or [])
+    rows, fixed = [], set()
+    dups = frozenset(n for n, c in label_counts(model, 'vdis').items() if c > 1) if model is not None else frozenset()
+    for e in final:
+        it = e.get('item')
+        if e['verdict'] == FIX and id(it) in planned and id(it) not in fixed:
+            fixed.add(id(it))
+            rows.append({'n': it['seq'], 'act': u'fix', 'host': host_label(model, it.get('host')),
+                         'item': short_hosts(short_item(model, it)),
+                         'why': first_clause(short_hosts(e['reason']), WHY_W)})
+    for it in plan or []:
+        if id(it) not in fixed:
+            rows.append({'n': it['seq'], 'act': u'fix', 'host': host_label(model, it.get('host')),
+                         'item': short_hosts(short_item(model, it)), 'why': u''})
+    rows.sort(key=lambda r: r['n'])
+    groups = collections.OrderedDict()
+    for verdict, act in ROW_ACTION:
+        rest = [e for e in final if e['verdict'] == verdict and not (verdict == FIX and id(e.get('item')) in planned)]
+        for e in sorted(rest, key=lambda e: (e['cls'], e['title'])):
+            host = host_label(model, e.get('host'))
+            roll = e.get('roll')
+            if roll:
+                g = groups.setdefault((act, e['cls'], u'roll', roll[0], host), {
+                    'act': act, 'host': host, 'cls': e['cls'], 'roll': first_clause(roll[0], 48, LABEL_CUTS), 'members': []})
+                g['members'].append(roll_member(roll, host, dups))
+                continue
+            why = first_clause(short_hosts(e['reason']), WHY_W)
+            g = groups.setdefault((act, e['cls'], host, why), {'act': act, 'host': host, 'cls': e['cls'], 'why': why,
+                                                               'entries': []})
+            g['entries'].append(e)
+    kinds = collections.OrderedDict()
+    for key, g in groups.items():
+        if 'roll' not in g:
+            kinds.setdefault(key[:3], []).append(key)
+    for kind, keys in kinds.items():
+        if len(keys) < 2 or sum(len(groups[k]['entries']) for k in keys) <= 4:
+            continue
+        top = max(keys, key=lambda k: len(groups[k]['entries']))
+        merged = dict(groups[top], entries=[e for k in keys for e in groups[k]['entries']])
+        merged['why'] = u'%s (and %d other reason%s, in the details)' % (
+            groups[top]['why'], len(keys) - 1, u'' if len(keys) == 2 else u's')
+        for k in keys:
+            del groups[k]
+        groups[kind + (u'merged',)] = merged
+    for g in groups.values():
+        if 'roll' in g:
+            members = g['members']
+            item = (u'%d %s' % (len(members), g['roll'])) if len(members) > 1 else g['roll']
+            why = u', '.join(members[:3]) + (u' and %d more' % (len(members) - 3) if len(members) > 3 else u'')
+        elif len(g['entries']) == 1:
+            item, why = row_item(g['entries'][0], g['host'], dups), g['why']
+        else:
+            item = u'%d %s' % (len(g['entries']), CLASS_PLURAL.get(g['cls']) or CLASS_TITLES.get(g['cls'], g['cls']))
+            why = g['why']
+        rows.append({'n': u'-', 'act': g['act'], 'host': g['host'], 'item': item, 'why': why})
+    return rows
+
+
+def table_lines(rows, item_w=ITEM_W, total=100):
+    host_w = max([4] + [len(r['host']) for r in rows])
+    why_w = max(28, total - (4 + 2 + 7 + 2 + host_w + 2 + item_w + 2))
+    fmt = u' %2s  %-7s  %-*s  %-*s  %s'
+    out = [(fmt % (u'#', u'ACTION', host_w, u'HOST', item_w, u'ITEM', u'WHY')).rstrip()]
+    for r in rows:
+        il = wrap(r['item'], item_w)
+        wl = wrap(r['why'], why_w) if r['why'] else [u'']
+        for i in range(max(len(il), len(wl))):
+            first = i == 0
+            out.append((fmt % (r['n'] if first else u'', r['act'] if first else u'', host_w,
+                               r['host'] if first else u'', item_w, il[i] if i < len(il) else u'',
+                               wl[i] if i < len(wl) else u'')).rstrip())
+    return out
+
+
+def report_notes(ctx, model, plan, ha):
+    out = []
+    by_host = collections.OrderedDict()
+    for it in plan or []:
+        if restarts_xapi(it):
+            by_host.setdefault(it.get('host'), []).append(it['seq'])
+    for hu, seqs in by_host.items():
+        out.append(u'%s %s xapi on %s for about a minute; its VMs keep running.'
+                   % (num_list(seqs), u'stops' if len(seqs) == 1 else u'stop', host_label(model, hu)))
+    if ha is not None and by_host:
+        out.append(u'HA is turned off for the whole pool around the xapi restart(s), and on again right after. A VM a '
+                   u'restart records halted is held from HA\'s restart until its disks are free (other-config:%s '
+                   u'keeps its setting).%s' % (HOLD_KEY, ha_cycle_note(model)))
+    for it in plan or []:
+        if it.get('later'):
+            out.append(u'%s first waits, for up to %s, until %s is quiet (now: %s%s).'
+                       % (it['seq'], format_age(ctx.opts.wait), host_label(model, it.get('host')),
+                          first_clause(it['later'][0], 50),
+                          (u'; and %d more' % (len(it['later']) - 1)) if len(it['later']) > 1 else u''))
+        if it.get('after_resync'):
+            out.append(u'%s is made only once xapi records VM(s) %s halted, after its restart.'
+                       % (it['seq'], u', '.join(it['after_resync'])))
+    return out
+
+
+def print_report(ctx, model, final, plan, ha, details=None, title=None):
+    say(u'')
+    if title:
+        say(u'%s:' % title)
+    if not final:
+        say(u'Nothing found: every check came back clean.')
+        return
+    rows = report_rows(model, final, plan)
+    for line in table_lines(rows):
+        say(line)
+    notes = report_notes(ctx, model, plan, ha)
+    if any(r['act'] == u'fix' and r['n'] == u'-' for r in rows):
+        notes.append(u'A fix row without a number is not among these changes: run this again for it.')
+    if notes or details:
+        say(u'')
+    for note in notes:
+        for i, line in enumerate(wrap(note, 96)):
+            say((u' ' if i == 0 else u'   ') + line)
+    if details:
+        say(u' Details: %s' % details)
+
+
+CLOSE_WORDS = {'fixed': u'done', 'already-fixed': u'done'}
+
+
+def print_result(eng, model):
+    say(u'')
+    if not eng.plan:
+        return
+    out = [(u' %2s  %-10s  %-5s  %s' % (u'#', u'RESULT', u'AT', u'NOTE')).rstrip()]
+    counts = collections.Counter()
+    for it in eng.plan:
+        status, detail = eng.results.get(it['seq'], ('not-attempted', u''))
+        word = CLOSE_WORDS.get(status) or RESULT_WORDS.get(status, status)
+        counts[word] += 1
+        note = _text(detail)
+        if status == 'partial' and note.startswith(u'done: ') and u'; ' in note:
+            note = note.split(u'; ', 1)[1]
+        elif status == 'unverified':
+            note = re.sub(u'^on [^:]+: ', u'', note)
+        limit = 70 if status in ('fixed', 'already-fixed', 'written') else 140
+        note = u'already fixed' if status == 'already-fixed' else first_clause(note, limit) if note else u''
+        lines = wrap(note, 74) if note else [u'']
+        out.append((u' %2s  %-10s  %-5s  %s' % (it['seq'], word, eng.result_at.get(it['seq'], u''), lines[0])).rstrip())
+        out.extend(u'                         %s' % l for l in lines[1:])
+    for line in out:
+        say(line)
+    say(u'')
+    say(u'%s.' % u', '.join(u'%d %s' % (n, w) for w, n in sorted(counts.items(), key=lambda kv: (kv[0] != u'done',
+                                                                                                 kv[0]))))
+
+
+def print_closing(ctx, model, final, tried=()):
+    first = getattr(ctx, 'first_final', None)
+    say(u'')
+    if not final:
+        say(u'The pool reads clean now: every check came back clean.')
+        return
+    before = dict((tuple(e['key']), e['verdict']) for e in first) if first is not None else None
+    again = set(tried)
+    same = [e for e in final if before is not None and before.get(tuple(e['key'])) == e['verdict'] and
+            not (e.get('item') and item_key(e['item']) in again)]
+    fresh = [e for e in final if not any(e is x for x in same)]
+    if fresh:
+        phase(u'new or changed since the first read, or still there after this run' if before is not None else
+              u'what the pool reads now')
+        for line in table_lines(report_rows(model, fresh, [])):
+            say(line)
+    if same:
+        counts = collections.Counter(e['verdict'] for e in same)
+        if fresh:
+            say(u'')
+        say(u'Unchanged since the first read: %s.' % u', '.join(
+            u'%d %s' % (counts[v], word) for v, word in ROW_ACTION if counts.get(v)))
+    if any(e['verdict'] == FIX for e in fresh):
+        say(u'Rows marked fix can be fixed by running this again.')
+
+
+def write_details(d, lines):
+    path = os.path.join(d, 'details.txt')
+    data = u'\n'.join([u'storage-state-fixer %s, %s' % (VERSION, time.strftime('%Y-%m-%d %H:%M:%S'))] + lines) + u'\n'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        append_all(fd, data.encode('utf-8', 'replace'))
+    finally:
+        os.close(fd)
+    return path
 
 
 def ha_cycle_text(model):
@@ -25376,6 +26066,7 @@ class Engine(object):
         self.act_ended = set()
         self.end_inert = set()
         self.noted = set()
+        self.result_at = {}
         self.pre_notes = {}
         self.gate_notes = {}
         self.flag_gone = set()
@@ -25440,7 +26131,7 @@ class Engine(object):
             sref = m.sr_by_uuid[sr]
             mref = m.sr_master(sref)
             if mref is None or mref not in m.hosts or not m.host_live(mref):
-                step('  SR %s has no live master, so its GC is not held off for this run' % m.srs[sref]['name_label'])
+                feed(u'', u'', u'GC of %s not held off' % sr_label(m, sr), u'note', why=u'the SR has no live master')
                 continue
             mu = m.hosts[mref]['uuid']
             journals = self.undo_journals(m, {mu: [['gc', sr]]})
@@ -25448,12 +26139,12 @@ class Engine(object):
             if why:
                 self.fence_down(fences)
                 self.j.rec('gc_run_refused', sr=sr, why=why)
-                step('  the GC of SR %s could not be held off for this run (%s): a change on that SR is skipped if the '
-                     'GC gets in its way' % (m.srs[sref]['name_label'], why))
+                feed(u'', u'', u'GC of %s not held off' % sr_label(m, sr), u'note',
+                     why=u'%s; a change on that SR is skipped if the GC gets in its way' % why)
                 continue
             fences[0][1]['run_hold'] = True
             self.gc_run[sr] = fences[0]
-            names.append(m.srs[sref]['name_label'])
+            names.append(sr_label(m, sr))
             if self.fence_aborted:
                 aborted.append(sr)
                 self.kicked.pop(sr, None)
@@ -25468,12 +26159,12 @@ class Engine(object):
         self.ctx.gc_held = set(self.gc_run) - self.gc_unsure
         self.gc_renewed = _now()
         if names:
-            step('  the GC of %s is held off until this run ends (an SR detach or delete on the SR master fails '
-                 'meanwhile)%s' % (', '.join(sorted(names)),
-                                   '; it was running on %s and was aborted the way SM aborts it; the end of this run '
-                                   'starts it again (if the run stops before that, on the pool master: %s)'
-                                   % (', '.join(m.name_sr(m.sr_by_uuid[u]) for u in aborted),
-                                      '; '.join('xe sr-scan uuid=%s' % u for u in aborted)) if aborted else ''))
+            feed(u'', u'', u'GC of %s held off for this run' % u', '.join(sorted(names)), u'ok',
+                 why=u'an SR detach or delete on its master fails until the run ends%s' % (
+                     (u'; it was running on %s and was aborted the way SM aborts it, and the end of this run starts it '
+                      u'again (if the run stops first, on the pool master: %s)'
+                      % (u', '.join(sr_label(m, u) for u in aborted),
+                         u'; '.join(u'xe sr-scan uuid=%s' % u for u in aborted))) if aborted else u''))
 
     def gc_journal_check(self, force=False):
         if not self.gc_run or (not force and self.gc_journal_at is not None and
@@ -25561,6 +26252,7 @@ class Engine(object):
 
     def result(self, it, status, detail=u'', show=True):
         self.results[it['seq']] = (status, _text(detail))
+        self.result_at[it['seq']] = time.strftime('%H:%M')
         try:
             self.j.rec('item', seq=it['seq'], status=status, detail=_text(detail), item=it)
         except EnvironmentError as exc:
@@ -25568,7 +26260,33 @@ class Engine(object):
                 self.journal_broken = True
                 self.fail('the run record %s cannot be written: %s' % (self.j.path, _text(exc)))
         if show:
-            step('  %d. %s: %s%s' % (it['seq'], it['cls'], status, (' - ' + _text(detail)) if detail else ''))
+            try:
+                self.feed_result(it, status, detail)
+            except Exception as exc:
+                say(u'%s. %s: %s (%s)' % (it['seq'], status, _text(detail), _text(exc)))
+
+    def item_model(self):
+        return self.audits[-1].model if self.audits else None
+
+    def item_who(self, it):
+        return self.name_of(it['host']) if it.get('host') else u'pool'
+
+    def feed_result(self, it, status, detail):
+        word = RESULT_WORDS.get(status, status)
+        text = short_item(self.item_model(), it)
+        detail = _text(detail)
+        extra = u'already fixed' if status == 'already-fixed' else u''
+        if status in ('fixed', 'already-fixed', 'written') and not HAND_CMD.search(detail):
+            feed(it['seq'], self.item_who(it), text, word, extra)
+        else:
+            feed(it['seq'], self.item_who(it), text, word, extra, why=detail)
+
+    def item_step(self, it, text, status=u'ok', why=u''):
+        feed(it['seq'], self.item_who(it), text, status, why=why)
+
+    def item_note(self, it, text, status=u'ok'):
+        head, rest = head_rest(text)
+        self.item_step(it, head, status, why=rest)
 
     def fail(self, text):
         self.problems.append(_text(text))
@@ -25903,10 +26621,11 @@ class Engine(object):
         self.gc_aborted_srs.update(self.fence_aborted)
         self.j.rec('fence_state', seq=it['seq'], tag=tag, states=states, why=why, gc_aborted=self.fence_aborted)
         if why and self.fence_aborted:
-            step('  the GC of SR %s was aborted while the exclusion was being taken; the end of this run starts it '
-                 'again (if the run stops before that, on the pool master: %s)'
-                 % (', '.join(sorted(set(self.fence_aborted))),
-                    '; '.join('xe sr-scan uuid=%s' % u for u in sorted(set(self.fence_aborted)))))
+            feed(u'', u'', u'GC of %s aborted' % u', '.join(sr_label(self.item_model(), u)
+                                                       for u in sorted(set(self.fence_aborted))),
+                 u'note', why=u'it was aborted while the exclusion was being taken; the end of this run starts it '
+                              u'again (if the run stops first, on the pool master: %s)'
+                              % u'; '.join(u'xe sr-scan uuid=%s' % u for u in sorted(set(self.fence_aborted))))
         return fences + ran, why
 
     def fence_check(self, fences, margin):
@@ -25955,7 +26674,6 @@ class Engine(object):
         gated = self.resync_gate(items)
         if items and not gated and not g:
             return
-        step('Phase %s: %s' % (name, dict(PHASES)[name]))
         output_sync()
         try:
             fn(gated)
@@ -26039,10 +26757,11 @@ class Engine(object):
         if _text(back.get('ha_restart_priority')) != '' or bool(back.get('ha_always_run')) != saved['always_run']:
             return ('VM "%s" reads ha-restart-priority %s and ha-always-run %s after its priority was held off'
                     % (vm.get('name_label'), back.get('ha_restart_priority'), back.get('ha_always_run')))
-        step('  VM "%s": its HA restart priority %s is held off (other-config:%s keeps it) %s'
-             % (vm.get('name_label'), prio, HOLD_KEY,
-                'across the HA cycle, so that HA does not start this halted VM when HA comes back' if kind == 'halted'
-                else 'until its disks are free, so that HA does not start it on disks still held'))
+        feed(u'', u'', u'HA priority of VM "%s" held off' % vm.get('name_label'), u'ok',
+             why=u'%s is kept in other-config:%s %s' % (
+                 prio, HOLD_KEY,
+                 u'across the HA cycle, so that HA does not start this halted VM when HA comes back' if kind == 'halted'
+                 else u'until its disks are free, so that HA does not start it on disks still held'))
         return None
 
     def release_ha(self, vu, saved):
@@ -26112,8 +26831,8 @@ class Engine(object):
                 return why or ('HA\'s monitor on the pool master was not seen past its first pass since %s (%s pass '
                                'line(s) in xensource.log)' % (xlog_time(since), n))
             if not shown:
-                step('  waiting, for up to %s, for HA\'s monitor to finish its first pass after HA came back (it '
-                     'starts every halted best-effort VM then)' % format_age(wait))
+                phase(u'waiting, for up to %s, for HA\'s monitor to finish its first pass after HA came back (it '
+                      u'starts every halted best-effort VM then)' % format_age(wait))
                 shown = True
             pause(10, False)
 
@@ -26121,7 +26840,6 @@ class Engine(object):
         if not self.holds:
             return
         wait = HOLD_PASS_WAIT if wait is None else wait
-        step('HA restart priorities held off by this run:')
         fresh, per, why = None, [], None
         try:
             fresh = self.audit(smlog=True)
@@ -26152,7 +26870,7 @@ class Engine(object):
             self.j.rec('ha_release', vm=vu, outcome=outcome, detail=text)
             if outcome in ('released', 'dropped', 'gone'):
                 self.holds.pop(vu)
-                step('  VM "%s": %s' % (name, text))
+                feed(u'', u'', u'HA priority of VM "%s"' % name, u'ok', why=text)
             else:
                 put, drop = hold_commands(vu, saved['priority'])
                 self.fail('VM "%s": its HA restart priority %s stays held off by this tool: %s. The next run puts it '
@@ -26188,9 +26906,13 @@ class Engine(object):
                 continue
             self.noted.add(vu)
             name = self.vm_name(vu)
-            first = ('VM "%s" (%s) is halted now (C26)' % (name, vu) if vu in self.resynced else
-                     'the xapi restart on %s also recorded VM "%s" (%s) halted (its domain was gone, which this run had '
-                     'not planned for, so nothing was changed on its disks)' % (self.name_of(self.flipped[vu]), name, vu))
+            also = (u'' if vu in self.resynced else
+                    u'the xapi restart on %s also recorded it halted (its domain was gone, which this run had not '
+                    u'planned for, so nothing was changed on its disks); ' % self.name_of(self.flipped[vu]))
+            first = (u'VM "%s" (%s) is halted now' % (name, vu) if vu in self.resynced else
+                     u'the xapi restart on %s also recorded VM "%s" (%s) halted (its domain was gone, which this run '
+                     u'had not planned for, so nothing was changed on its disks)'
+                     % (self.name_of(self.flipped[vu]), name, vu))
             left = [it for it in self.plan if vu in (it.get('after_resync') or []) and
                     (self.results.get(it['seq']) or ('',))[0] not in ('fixed', 'already-fixed')]
             after = '' if not left else (', and only after running this tool again: %d change(s) on its disks were not '
@@ -26206,13 +26928,15 @@ class Engine(object):
             mark = hold_mark_of(vm)
             done = self.hold_texts.get(vu)
             if vm.get('power_state') in ('Running', 'Paused'):
-                step('%s; it runs again now (%s on %s)' % (first, vm['power_state'], self.name_of_ref(vm['resident_on'])))
+                feed(u'', u'', u'VM "%s" runs again' % (vm.get('name_label') or name), u'ok',
+                     why=u'%sit is %s on %s now' % (also, vm['power_state'], self.name_of_ref(vm['resident_on'])))
             elif mark is not None and 'raw' not in mark and not prio:
                 warn('%s; HA does not start it while its restart priority %s is held off by this tool (other-config:%s), '
                      'which lasts until its disks are free%s. Run this tool again then: it puts the priority back'
                      % (first, mark['priority'], HOLD_KEY, (' (now: %s)' % done[1]) if done else ''))
             elif prio == 'restart' and vm.get('ha_always_run') and ha_on:
-                step('%s; its disks are free and HA protects it, so HA starts it.' % first)
+                feed(u'', u'', u'VM "%s" halted, HA starts it' % (vm.get('name_label') or name), u'note',
+                     why=u'%sits disks are free and HA protects it' % also)
             elif prio == 'restart' and ha_on:
                 warn('%s; HA does not restart it: its ha-always-run is off (xapi clears it when it records a VM halted '
                      'while the pool\'s ha-reboot-vm-on-internal-shutdown is false). This tool does not start VMs: '
@@ -26385,7 +27109,7 @@ class Engine(object):
             if mref is None or mref not in m.hosts or not m.host_live(mref):
                 return [], set(), 'SR %s has no live master, so its GC cannot be held off' % m.srs[sref]['name_label']
             plan.setdefault(m.hosts[mref]['uuid'], []).append(['gc', m.srs[sref]['uuid']])
-            names.append(m.srs[sref]['name_label'])
+            names.append(sr_label(m, m.srs[sref]['uuid']))
         if not plan:
             return [], set(self.gc_run), None
         journals = self.undo_journals(m, plan)
@@ -26439,10 +27163,11 @@ class Engine(object):
                     found.update(left)
                     break
                 for sr in sorted(left):
-                    step('  SR %s carries unfinished clone or leaf-coalesce journal(s) %s; xe sr-scan lets SM finish or '
-                         'undo them first, which it cannot while the GC is held off' % (m.name_sr(m.sr_by_uuid[sr]),
-                                                                                        ', '.join(left[sr][:4])))
                     r = xe_sm('sr-scan', 'uuid=' + sr, timeout=SCAN_TIMEOUT)
+                    feed(u'', u'', u'xe sr-scan of %s' % sr_label(m, sr),
+                         u'ok' if r.ok else u'failed',
+                         why=u'it carries unfinished clone or leaf-coalesce journal(s) %s, which SM finishes or undoes '
+                             u'on a scan, and cannot while the GC is held off' % u', '.join(left[sr][:4]))
                     self.j.rec('journal_scan', sr=sr, journals=left[sr], ok=r.ok, why=None if r.ok else r.why())
                     if not r.ok:
                         warn('xe sr-scan uuid=%s failed: %s%s' % (sr, r.why(), race_note(r)))
@@ -26452,12 +27177,12 @@ class Engine(object):
         held = set(lk[1] for locks in plan.values() for lk in locks)
         aborted = sorted(set(self.fence_aborted) & held)
         self.j.rec('gc_hold', host=h.uuid, srs=sorted(held), aborted=aborted, journals=journals or {})
-        step('  %s: the GC of %s is held off until xapi answers again (an SR detach or delete on the SR master fails '
-             'meanwhile)%s' % (
-                 h.name, ', '.join(sorted(names)), '; it was running on %s and was aborted the way SM aborts it; the end '
-                 'of this run starts it again (if the run stops before that, on the pool master: %s)'
-                 % (', '.join(m.name_sr(m.sr_by_uuid[u]) for u in aborted),
-                    '; '.join('xe sr-scan uuid=%s' % u for u in aborted)) if aborted else ''))
+        feed(u'', h.name, u'GC of %s held off until xapi answers again' % u', '.join(sorted(names)), u'ok',
+             why=u'an SR detach or delete on its master fails meanwhile%s' % (
+                 (u'; it was running on %s and was aborted the way SM aborts it, and the end of this run starts it '
+                  u'again (if the run stops first, on the pool master: %s)'
+                  % (u', '.join(sr_label(m, u) for u in aborted),
+                     u'; '.join(u'xe sr-scan uuid=%s' % u for u in aborted))) if aborted else u''))
         for sr, jn in sorted((journals or {}).items()):
             warn('SR %s still carries unfinished journal(s) %s after the scan: while its GC is held off, every SM '
                  'command on it that is not an attach or activate fails after 60s on its master (snapshots and so '
@@ -26588,7 +27313,7 @@ class Engine(object):
         if hv.unmapped:
             reasons.append('%d tapdisk(s) here serve images that cannot be mapped to a VDI' % len(hv.unmapped))
         for row in hv.unlisted:
-            reasons.append('tapdisk pid %s is not listed by tap-ctl (it does not answer its queries, see C15)'
+            reasons.append('tapdisk pid %s is not listed by tap-ctl (it does not answer its queries)'
                            % row['pid'])
         if hv.phantoms and not hv.phantoms_explained:
             reasons.append('tap-ctl list shows pid %s, which is not a tapdisk' % ', '.join(str(r['pid'])
@@ -26684,14 +27409,14 @@ class Engine(object):
                                     'that' % h.name]), fresh
             gap = int(round(every + sum(took) / len(took)))
             if passed:
-                step('  %s is quiet; it is checked once more in about %ds before HA is turned off, since it was busy'
-                     % (h.name, gap))
+                feed(u'', h.name, u'quiet now; checked once more in about %ds' % gap, u'wait',
+                     why=u'it was busy before, and HA is turned off only once it stays quiet')
                 pause(every)
                 continue
             if reasons != shown:
-                step('  %s is not ready for a xapi stop yet: %s; re-checking about every %ds (each check reads the '
-                     'pool) for up to %s, at least %d times' % (h.name, '; '.join(reasons[:4]), gap,
-                                                               format_age(max(0, deadline - _now())), min_polls))
+                feed(u'', h.name, u'not ready for a xapi stop yet', u'wait',
+                     why=u'%s; re-checked about every %ds (each check reads the pool) for up to %s, at least %d times'
+                         % (u'; '.join(reasons[:4]), gap, format_age(max(0, deadline - _now())), min_polls))
                 shown = reasons
             pause(every)
 
@@ -26719,12 +27444,13 @@ class Engine(object):
                     continue
                 last[h.uuid] = reasons
                 if reasons and reasons != shown.get(h.uuid):
-                    step('  %s is not ready for a xapi stop yet: %s; re-checked with the other hosts about every %ds '
-                         'for up to %s' % (h.name, '; '.join(reasons[:4]), int(round(every + _now() - t0)),
-                                          format_age(max(0, deadline - _now()))))
+                    feed(u'', h.name, u'not ready for a xapi stop yet', u'wait',
+                         why=u'%s; re-checked with the other hosts about every %ds for up to %s'
+                             % (u'; '.join(reasons[:4]), int(round(every + _now() - t0)),
+                                format_age(max(0, deadline - _now()))))
                     shown[h.uuid] = reasons
                 elif not reasons:
-                    step('  %s is quiet; it is checked once more, since it was busy' % h.name)
+                    feed(u'', h.name, u'quiet now; checked once more, since it was busy', u'wait')
             if not left or _now() + every > deadline:
                 break
             checkpoint()
@@ -26737,8 +27463,9 @@ class Engine(object):
         for it in [x for x in self.plan if x.get('before_restart') and x['seq'] not in self.results]:
             if self.halt:
                 break
-            step('  %d. %s first: xapi\'s start-up on the host its stale %s names would strip the live marker next to '
-                 'it too' % (it['seq'], it['cls'], ', '.join(it['stale'])))
+            self.item_step(it, u'made first, before the xapi restart', u'note',
+                           why=u'xapi\'s start-up on the host its stale %s names would strip the live marker next to '
+                               u'it too' % u', '.join(it['stale']))
             self.reset_marker(it)
             checkpoint()
         by = collections.OrderedDict()
@@ -26843,8 +27570,11 @@ class Engine(object):
                                 self.busy_hosts[h.uuid] = _now()
                             for it in todo:
                                 note = self.pre_notes.get(it['seq'])
-                                self.result(it, 'partial' if note else 'skipped', '%s (%s)' % (
-                                    note or 'not stopped', '; '.join(reasons[:6])))
+                                if note:
+                                    self.result(it, 'partial', 'xapi on %s was not stopped (%s); %s'
+                                                % (h.name, '; '.join(reasons[:6]), note))
+                                else:
+                                    self.result(it, 'skipped', 'not stopped (%s)' % '; '.join(reasons[:6]))
                             continue
                     if not todo:
                         continue
@@ -26946,8 +27676,6 @@ class Engine(object):
                 done[key] = None
                 out.append(it)
                 continue
-            step('  %d. %s: removing what SM left of VDI %s on %s, before the stop' % (it['seq'], it['cls'], it['vdi'],
-                                                                                      h.name))
             texts = []
             if pre.get('closed'):
                 text, why = self.detach_closed(it, h, pre['closed'])
@@ -26972,7 +27700,11 @@ class Engine(object):
                 % (text, h.name, 'the VDI is not in xapi, so nothing uses it; the next run of this tool removes it'
                    if it.get('gone') else 'start or migrate no VM with this disk onto %s until a later run of this tool '
                    'has removed it' % h.name))
-            step('  %d. %s: %s' % (it['seq'], it['cls'], text))
+            last = texts[-1] if texts else text
+            if last.startswith(u'removed what SM left of') and u': ' in last:
+                last = last.split(u': ', 1)[1]
+            self.item_step(it, u'removed what SM left of %s' % disk_label(self.item_model(), it['vdi']),
+                           why=short_uuids(u'; '.join(texts[:-1] + [last])))
             if pre.get('minor') is not None:
                 try:
                     res = self.ctx.transport.call(h, 'tap-free', {'minor': pre['minor']}, timeout=180)
@@ -26980,8 +27712,8 @@ class Engine(object):
                     res = {'problems': [_text(exc)]}
                 self.j.rec('tap_free', seq=it['seq'], host=h.uuid, minor=pre['minor'], result=res)
                 if not res.get('done') and not res.get('already'):
-                    step('  %d. %s: tap minor %d was not released (a later run does it): %s'
-                         % (it['seq'], it['cls'], pre['minor'], '; '.join((res.get('problems') or ['no detail'])[:3])))
+                    self.item_step(it, u'tap minor %d not released (a later run does it)' % pre['minor'], u'note',
+                                   why=u'; '.join((res.get('problems') or ['no detail'])[:3]))
             back = self.audit(hosts=[h.uuid], smlog=False)
             bv = back.view(back.model.host_by_uuid[h.uuid])
             left, unknown = footprint_of(bv, it['sr'], it['vdi'], strict=True)
@@ -27008,8 +27740,6 @@ class Engine(object):
             return None
         if not temp:
             return 'nothing'
-        step('  %d. %s: ending migration leftover domain %s (%s) on %s, before the stop'
-             % (it['seq'], it['cls'], temp['domid'], temp['tid'], h.name))
         self.act_on(it)
         try:
             res = self.ctx.transport.call(h, 'temp-destroy', {'vm': it['vm'], 'tid': temp['tid'],
@@ -27024,8 +27754,8 @@ class Engine(object):
                                                                                                why))
             self.result(it, 'skipped', 'domain %s was not ended, and nothing was changed: %s' % (temp['domid'], why))
             return False
-        step('  %d. %s: ended domain %s and removed xenopsd\'s record %s on %s'
-             % (it['seq'], it['cls'], temp['domid'], temp['tid'], h.name))
+        self.item_step(it, u'ended leftover domain %s, removed its record' % temp['domid'],
+                       why=u'its xenopsd record was %s' % temp['tid'])
         return True
 
     def init_settled(self, names):
@@ -27033,7 +27763,7 @@ class Engine(object):
             text = self.init_texts.pop(n, None)
             if text in self.problems:
                 self.problems.remove(text)
-                step('  xapi on %s finished initialising after all' % n)
+                feed(u'', n, u'xapi finished initialising after all', u'ok')
 
     def stop_edit_start(self, h, items, fresh, gc_held=()):
         self.act_may_run = False
@@ -27128,8 +27858,6 @@ class Engine(object):
             self.settled[h.uuid] = False
             self.act_items[h.uuid] = list(items)
             self.act_resyncs[h.uuid] = list(resyncs)
-            step('  %s: handing the stop/edit/start to its agent (it runs detached, with a guardian that starts '
-                 'xapi again if it dies)' % h.name)
             self.act_on(*all_items)
             self.act_began = time.time()
             self.ctx.transport.call(h, 'act-start', {'spec': spec}, timeout=ACT_START_TIMEOUT)
@@ -27226,10 +27954,11 @@ class Engine(object):
             self.init_texts[h.name] = 'xapi on %s is answering but did not finish initialising in time' % h.name
             self.fail(self.init_texts[h.name])
         for note in start.get('settled') or []:
-            step('  %s: %s' % (h.name, note))
+            head, rest = head_rest(note)
+            feed(u'', h.name, head, u'note', why=rest)
         for u in start.get('restored') or []:
             if not u.startswith(RESTORE_UNITS):
-                step('  %s: started again: %s' % (h.name, u))
+                feed(u'', h.name, u'started again: %s' % u, u'ok')
         for u in start.get('missing_units') or []:
             warn('%s was active on %s before xapi was stopped and is not now; it was not started again: check it'
                  % (u, h.name))
@@ -27242,8 +27971,8 @@ class Engine(object):
             if urgent:
                 raise Failed(urgent)
             return
-        step('  %s: xapi is back; reading storage.db again in %ds' % (h.name, VERIFY_DELAY))
-        pause(VERIFY_DELAY, False)
+        count_down(u'storage.db on %s read again in %ds' % (short_name(h.name), VERIFY_DELAY),
+                   VERIFY_DELAY, False)
         check = self.audit(hosts=[h.uuid], smlog=False)
         cv = check.view(m.host_by_uuid[h.uuid])
         if cv.claim is None:
@@ -27347,8 +28076,8 @@ class Engine(object):
                 return
             x.host.disable(href)
             self.j.rec('disabled_again', host=h.uuid)
-            step('  %s was disabled before this run; xapi enabled it again when it restarted, so it is disabled again'
-                 % h.name)
+            feed(u'', h.name, u'disabled again', u'ok',
+                 why=u'it was disabled before this run, and xapi enabled it when it restarted')
         except Exception as exc:
             self.fail('%s was disabled before this run, its xapi restart enabled it again, and it could not be disabled '
                       'again (%s): disable it with xe host-disable uuid=%s' % (h.name, _text(exc), h.uuid))
@@ -27474,8 +28203,8 @@ class Engine(object):
                 self.result(it, 'skipped', 'xapi was not restarted again: %s; xapi stays blind to the running VM until '
                                            'its next restart' % '; '.join(reasons[:6]))
             return
-        step('  %s: restarting xapi once more, so that it takes in the VM(s) its domains run while it records them '
-             'halted' % h.name)
+        feed(num_list(it['seq'] for it in items), h.name, u'restarting xapi once more', u'note',
+             why=u'so that it takes in the VM(s) its domains run while it records them halted')
         self.stop_edit_start(h, items, fresh, sorted(gc_held))
 
     def adopt_results(self, h, items, wait):
@@ -27578,7 +28307,33 @@ class Engine(object):
             self.j.rec('memory_differs', host=h.uuid, file_only=sorted(list(x) for x in want - mem)[:20],
                        memory_only=sorted(list(x) for x in mem - want)[:20])
 
+    def act_line(self, h, state, detail):
+        nums = num_list(it['seq'] for it in (self.act_items.get(h.uuid) or []) + (self.act_resyncs.get(h.uuid) or []))
+        if state == 'stopping':
+            feed(nums, h.name, u'xapi stopping', u'wait')
+        elif state == 'stopped':
+            self.act_down_at = _now()
+            feed(nums, h.name, u'xapi stopped', u'ok')
+        elif state == 'writing':
+            if detail.startswith(u'written and verified'):
+                feed(nums, h.name, u'storage.db written and verified', u'ok')
+        elif state == 'done':
+            down = getattr(self, 'act_down_at', None)
+            feed(nums, h.name, u'xapi started and answering', u'ok',
+                 (u'%ds down' % int(_now() - down)) if down else u'')
+        elif state == 'starting':
+            return
+        elif state == 'refused':
+            feed(nums, h.name, u'xapi stop refused by the host, nothing stopped', u'refused', why=detail)
+        elif state == 'rolled-back':
+            feed(nums, h.name, u'storage.db edit rolled back, xapi started again', u'rolled-back', why=detail)
+        elif state in ('failed', 'hung', 'host-down', 'error'):
+            feed(nums, h.name, u'xapi stop, edit and start', u'FAILED', why=detail)
+        else:
+            feed(nums, h.name, u'xapi stop, edit and start: %s' % state, u'note', why=detail)
+
     def poll_act(self, h, attempt):
+        self.act_down_at = None
         deadline = _now() + ACT_WAIT
         last = None
         errors = 0
@@ -27605,9 +28360,10 @@ class Engine(object):
             if st is not None:
                 status = st.get('status') or {}
                 state = status.get('state')
-                if state != last:
-                    step('  %s: %s%s' % (h.name, state, (' - ' + _text(status.get('detail'))) if status.get('detail') else ''))
-                    last = state
+                mark = (state, _text(status.get('detail') or u'') if state == 'writing' else None)
+                if state is not None and mark != last:
+                    self.act_line(h, state, _text(status.get('detail') or u''))
+                    last = mark
                 if state in ACT_ENDS:
                     return st
                 seen = st
@@ -27776,45 +28532,57 @@ class Engine(object):
             self.clear_marker()
             raise Skip('HA is not touched: the pool-wide note that this run turned it off could not be written (%s)'
                        % _text(exc))
-        step('Disabling HA...')
+        live = Live(u'turning HA off for the whole pool')
+        live.update(u'pool-ha-disable')
         self.ha_touched = True
-        self.j.rec('ha_disable_begin')
-        waiting(u'xe pool-ha-disable')
-        r = xe('pool-ha-disable', timeout=HA_DISABLE_TIMEOUT)
-        if not r.ok:
-            warn('xe pool-ha-disable: %s' % r.why())
-        pool = self.pool_record()[1]
-        if pool['ha_enabled'] is not False:
-            ops = ha_operations(pool)
-            raise Failed('HA still reads %s after xe pool-ha-disable (%s)%s' % (
-                canon(pool['ha_enabled']), r.why(), ('; xapi is still running %s, which can turn HA off later on its '
-                                                     'own' % ', '.join(ops)) if ops else ''))
-        deadline = _now() + XHAD_GONE_WAIT
-        waiting(u'every host to disarm HA')
-        while True:
-            bad = self.disarmed_problems()
-            ops = ha_operations(self.pool_record()[1])
-            if not bad and not ops:
-                break
-            if _now() > deadline:
-                raise Failed('HA is off in the pool but not settled after %ds: %s'
-                             % (XHAD_GONE_WAIT, '; '.join(bad + ['xapi still runs %s' % ', '.join(ops)] if ops
-                                                          else bad)))
-            pause(2)
-        self.j.rec('ha_disabled')
-        step('HA is disabled, and disarmed on every host.')
+        try:
+            self.j.rec('ha_disable_begin')
+            waiting(u'xe pool-ha-disable')
+            r = xe('pool-ha-disable', timeout=HA_DISABLE_TIMEOUT)
+            if not r.ok:
+                warn('xe pool-ha-disable: %s' % r.why())
+            pool = self.pool_record()[1]
+            if pool['ha_enabled'] is not False:
+                ops = ha_operations(pool)
+                raise Failed('HA still reads %s after xe pool-ha-disable (%s)%s' % (
+                    canon(pool['ha_enabled']), r.why(), ('; xapi is still running %s, which can turn HA off later on '
+                                                         'its own' % ', '.join(ops)) if ops else ''))
+            deadline = _now() + XHAD_GONE_WAIT
+            waiting(u'every host to disarm HA')
+            live.update(u'disarming')
+            while True:
+                bad = self.disarmed_problems()
+                ops = ha_operations(self.pool_record()[1])
+                if not bad and not ops:
+                    break
+                if _now() > deadline:
+                    raise Failed('HA is off in the pool but not settled after %ds: %s'
+                                 % (XHAD_GONE_WAIT, '; '.join(bad + ['xapi still runs %s' % ', '.join(ops)] if ops
+                                                              else bad)))
+                pause(2)
+            self.j.rec('ha_disabled')
+        except Interrupted:
+            live.done(u'stopped')
+            raise
+        except BaseException:
+            live.done(u'FAILED')
+            raise
+        live.done(u'ok', u'disarmed on every host')
 
     def enable_ha(self):
         if self.ha is None or self.ha_restored:
             return
         stage = 'pre'
+        live = Live(u'turning HA on again')
         try:
             waiting(u'HA to be enabled again')
             late = set(self.init_late)
             bad = [u for u in self.unsettled() if self.name_of(u) not in late]
             if bad:
+                live.done(u'FAILED')
                 return self.ha_not_back('xapi on %s is not proven up and initialised, so HA is not enabled '
                                         'automatically' % ', '.join(self.name_of(u) for u in bad), 'pre')
+            live.update(u'waiting', u'for xapi on every host')
             self.wait_live()
             deadline = _now() + INIT_WAIT
             while True:
@@ -27862,7 +28630,8 @@ class Engine(object):
             stage = 'enable'
             if m.pool['ha_enabled'] is not True:
                 self.hold_halted(m)
-                step('Re-enabling HA (heartbeat SR %s)...' % ', '.join(self.ha.d['srs']))
+                live.update(u'pool-ha-enable',
+                            u'heartbeat SR %s' % u', '.join(sr_label(m, s) for s in self.ha.d['srs']))
                 self.j.rec('ha_enable_begin')
                 deadline = _now() + HA_ENABLE_WINDOW
                 while True:
@@ -27872,7 +28641,7 @@ class Engine(object):
                         break
                     if _now() > deadline or upgrade_refused(r.why()):
                         raise Failed('xe pool-ha-enable: %s' % r.why())
-                    step('HA did not enable yet (%s); retrying in %ds' % (r.why(), HA_ENABLE_RETRY))
+                    feed(u'', u'', u'HA did not enable yet; retrying in %ds' % HA_ENABLE_RETRY, u'wait', why=r.why())
                     pause(HA_ENABLE_RETRY, False)
             stage = 'params'
             for param, key, want in (('ha-host-failures-to-tolerate', 'ha_host_failures_to_tolerate',
@@ -27887,8 +28656,9 @@ class Engine(object):
                 if _text(pool[key]).lower() != want:
                     raise Failed('HA is enabled, but %s reads %s and setting it back to %s failed (%s)'
                                  % (param, _text(pool[key]), want, r.why()))
-                step('%s is %s again.' % (param, want))
+                feed(u'', u'', u'%s set back to %s' % (param, want), u'ok')
             stage = 'armed'
+            live.update(u'arming')
             deadline = _now() + REARM_WAIT
             while True:
                 bad = []
@@ -27915,13 +28685,14 @@ class Engine(object):
             if block:
                 raise Failed('HA reads enabled and armed, but %s' % '; '.join(block))
         except Exception as exc:
+            live.done(u'FAILED')
             return self.ha_not_back(_text(exc), stage)
         self.ha_restored = True
         try:
             self.j.rec('ha_enabled')
         except Exception as exc:
             warn('the run record could not be written (%s)' % _text(exc))
-        step('HA is enabled again, armed on every host, and its settings read back as they were.')
+        live.done(u'ok', u'armed on every host, settings as before')
         self.clear_marker()
 
     def hold_halted(self, m):
@@ -27931,8 +28702,9 @@ class Engine(object):
             if why:
                 self.fail('%s: HA starts it when HA comes back' % why)
         if prot:
-            step('  HA comes back with VM(s) %s halted while their ha-always-run is set: HA tries to start them, as it '
-                 'already did while it was on' % ', '.join('"%s"' % v['name_label'] for v in prot[:6]))
+            feed(u'', u'', u'HA comes back with %d VM(s) halted and protected' % len(prot), u'note',
+                 why=u'%s have ha-always-run set: HA tries to start them, as it already did while it was on'
+                     % u', '.join(u'"%s"' % v['name_label'] for v in prot[:6]))
 
     def ha_on_now(self):
         try:
@@ -28122,7 +28894,8 @@ class Engine(object):
                     if not busy:
                         self.busy_hosts[h.uuid] = _now()
                 return fresh, e, why
-            step('  %d. %s: waiting - %s' % (it['seq'], it['cls'], why))
+            self.item_step(it, short_item(self.item_model(), it), u'waiting', why=why[len(WAIT) + 2:]
+                           if why.startswith(WAIT + ': ') else why)
             pause(RETEST_EVERY)
 
     def from_batch(self, it, hosts, kw):
@@ -28211,7 +28984,7 @@ class Engine(object):
             if why:
                 return self.result(it, 'skipped', '%s, so the VBD was not unplugged (SM refuses to deactivate a VDI '
                                    'that carries it)%s' % (why, self.inert_note(h, it)))
-            step('  %d. %s: %s' % (it['seq'], it['cls'], unkeyed))
+            self.item_note(it, unkeyed)
         if attached:
             vmholds, why, risky = self.hold_starts(it, it['vdi'])
             if why:
@@ -28386,20 +29159,21 @@ class Engine(object):
                 self.fail_item(it, 'the backend node did not read back as %s' % ('gone' if remove else 'inert'))
             if res.get('gone'):
                 self.victims[it['seq']] = None
-                step('  /dev/sm/backend/%s/%s on %s is already gone: there was nothing to %s'
-                     % (it['sr'], it['vdi'], h.name, 'remove' if remove else 'make inert'))
+                self.item_step(it, u'backend node already gone', u'ok',
+                               why=u'/dev/sm/backend/%s/%s: there was nothing to %s'
+                                   % (it['sr'], it['vdi'], 'remove' if remove else 'make inert'))
                 return None
             self.inert_made.add(it['seq'])
             if res.get('done') and 'minor_serves' in res:
                 self.victims[it['seq']] = res['minor_serves']
-            step('  /dev/sm/backend/%s/%s on %s is %s%s%s' % (
-                it['sr'], it['vdi'], h.name, 'removed' if remove else 'inert',
-                (', with %s' % ', '.join(os.path.basename(p) if p.endswith('.attach_info') else 'its NBD link'
-                                          for p in (res.get('removed') or [])[1:])) if remove and res.get('removed')
-                and len(res['removed']) > 1 else '',
-                (' (it pointed at tap minor %d, which serves %s)' % (
+            self.item_step(it, u'backend node %s' % ('removed' if remove else 'made inert'), u'ok', why=u'%s%s%s' % (
+                u'/dev/sm/backend/%s/%s' % (it['sr'], it['vdi']),
+                (u', with %s' % u', '.join(os.path.basename(p) if p.endswith('.attach_info') else u'its NBD link'
+                                           for p in (res.get('removed') or [])[1:])) if remove and res.get('removed')
+                and len(res['removed']) > 1 else u'',
+                (u' (it pointed at tap minor %d, which serves %s)' % (
                     it['inert']['rdev'][1], (res.get('minor_serves') or {}).get('path')))
-                if res.get('minor_serves') else ''))
+                if res.get('minor_serves') else u''))
             return None
         if ((self.ctx.caps.get(h.uuid) or {}).get('blktap2') or {}).get('lsof_bug') is not False:
             res = self.ctx.transport.call(h, 'mount-probe', {'timeout': 10, 'budget': 120, 'dwait': 5}, timeout=600)
@@ -28708,7 +29482,7 @@ class Engine(object):
             return (' (SM\'s lsof found no process behind the blktap device of a tapdisk that is gone: leftover '
                     'blktap files that were not predicted; run the tool again)')
         if 'Paused key found' in text or 'Paused or host_ref key found' in text:
-            return ' (the VDI carries sm-config paused, so SM refused to deactivate it: see C11)'
+            return ' (the VDI carries sm-config paused, so SM refused to deactivate it)'
         if re.search(r'VDI \S+ locked|SR locked, retrying', text):
             return ' (SM found the VDI or its SR locked by another SM operation)'
         if 'Device or resource busy' in text or 'still open' in text or 'errno -16' in text:
@@ -28716,7 +29490,7 @@ class Engine(object):
         if 'Connection timed out' in text and 'tap-ctl' in text:
             return (' (tap-ctl got no answer from the tapdisk: it is deaf, or wedged in a close that never returns, and '
                     'a tapdisk whose close timed out refuses every request afterwards. Run the tool again: it is '
-                    'reported as C15, and the fix ends the tapdisk of a leaked datapath)')
+                    'reported as not answering, and the fix ends the tapdisk of a leaked datapath)')
         if 'no answer within' in err:
             return ' (the call did not finish in time, so its state is not known: run the tool again)'
         return ''
@@ -29128,7 +29902,7 @@ class Engine(object):
             done.append(s)
             notes.append(text)
             if s != steps[-1]:
-                step('  %d. %s: %s' % (it['seq'], it['cls'], text))
+                self.item_note(it, text)
             if s == until:
                 return
         extra = self.c03_verify(it, h) if len(steps) > 1 else ''
@@ -29230,7 +30004,7 @@ class Engine(object):
         if text is None:
             return
         done.append('end')
-        step('  %d. %s: %s' % (it['seq'], it['cls'], text))
+        self.item_note(it, text)
         freed = self.minor_free(it, h, it['minor'], done)
         if freed is None:
             return
@@ -29785,7 +30559,7 @@ class Engine(object):
             problems, waits = lv_put_proof(a, hv, it['sr'], it['vdi'], want)
             if problems or not waits or _now() + RETEST_EVERY > deadline:
                 break
-            step('  %d. %s: waiting - %s' % (it['seq'], it['cls'], '; '.join(waits[:3])))
+            self.item_step(it, short_item(self.item_model(), it), u'waiting', why=u'; '.join(waits[:3]))
             pause(RETEST_EVERY)
         if problems or waits:
             why = '; '.join((problems + waits)[:6])
@@ -30086,9 +30860,10 @@ class Engine(object):
         else:
             why = None
             self.victims[it['seq']] = None
-            step('  %d. %s: xapi asks SM for nothing when it removes %s (another datapath of the VDI keeps it attached '
-                 'on %s), so its backend node is left for the teardown of the last of them'
-                 % (it['seq'], it['cls'], it['dp'], h.name))
+            self.item_step(it, u'backend node left for the last datapath', u'note',
+                           why=u'xapi asks SM for nothing when it removes %s (another datapath of the VDI keeps it '
+                               u'attached on %s), so its backend node is left for the teardown of the last of them'
+                               % (it['dp'], h.name))
         if why:
             return self.chain_stop(it, h, done, why)
         moved = self.changed(fresh, h, vdis=[it['vdi']], srs=[it['sr']])
@@ -30112,7 +30887,7 @@ class Engine(object):
             if why:
                 return self.chain_stop(it, h, done, 'not torn down: %s%s' % (why, self.inert_note(h, it)))
             if wrote:
-                step('  %d. %s: %s' % (it['seq'], it['cls'], wrote))
+                self.item_note(it, wrote)
             since = self.host_now(fresh, h)
             self.act_on(it)
             r = xe_sm('host-sm-dp-destroy', 'uuid=' + h.uuid, 'dp=' + it['dp'], 'allow-leak=false',
@@ -30276,7 +31051,7 @@ class Engine(object):
             if why:
                 return self.result(it, 'skipped', 'not removed: %s' % why)
             if wrote:
-                step('  %d. %s: %s' % (it['seq'], it['cls'], wrote))
+                self.item_note(it, wrote)
             since = self.host_now(fresh, h)
             pre = self.event_token() if idle else None
             busy = self.holder_busy(hold[1]) if idle else None
@@ -30359,7 +31134,7 @@ class Engine(object):
         if why:
             return self.chain_stop(it, h, done, 'not removed: %s' % why)
         if wrote:
-            step('  %d. %s: %s' % (it['seq'], it['cls'], wrote))
+            self.item_note(it, wrote)
         self.act_on(it)
         r = xe_sm('host-sm-dp-destroy', 'uuid=' + h.uuid, 'dp=' + it['dp'], 'allow-leak=true', timeout=DP_DESTROY_TIMEOUT)
         if not r.ok:
@@ -30778,7 +31553,7 @@ class Engine(object):
                                'on %s and the GC of its SR held off%s%s' % (
                                    ', '.join(it['stale']), hm.name, ', '.join(h.name for h, locks in plan),
                                    ('; the stale %s removed with it' % ', '.join(first)) if first else '',
-                                   ('; %s stays: C11/C10 judge it on its own' % ', '.join(flags)) if flags else ''))
+                                   ('; %s stays: it is judged on its own' % ', '.join(flags)) if flags else ''))
         self.result(it, 'fixed', '%s removed by SM\'s own reset (resetvdis.reset_vdi on %s; is_open: %s), with SM\'s '
                     'VDI lock held on %s and the GC of its SR held off%s%s%s%s' % (
                         ', '.join(it['stale']), hm.name, ', '.join(
@@ -30789,7 +31564,7 @@ class Engine(object):
                         ('; the stale %s was gone already when the reset ran' % ', '.join(gone_flags))
                         if gone_flags else '',
                         ('; SM\'s reset raised "%s" and was run once more' % res['retried']) if res.get('retried') else '',
-                        ('; %s stays (SM clears it only when it asks a host that is still there): C11/C10 judge it '
+                        ('; %s stays (SM clears it only when it asks a host that is still there): it is judged '
                          'on its own' % ', '.join(flags)) if flags else ''))
 
     def direct_recheck(self, it):
@@ -30962,7 +31737,7 @@ class Engine(object):
                 got = self.step_refresh(it, h, fresh, [])
                 if got is None:
                     continue
-                step('  %d. %s: %s' % (it['seq'], it['cls'], got))
+                self.item_note(it, got)
                 fresh = self.audit(hosts=self.sr_hosts(it['sr'], h))
             action, why = self.unpause_target(fresh, h, it)
             if action is None:
@@ -31034,10 +31809,10 @@ class Engine(object):
                     text = 'state %s now; it answers tap-ctl stats and %s' % (tap_state_text(row[0]['state']), how)
                     if 'unkey' in (it.get('steps') or []):
                         done, more = self.c12_unkey(it, h)
-                        text += '; ' + more
                         if not done:
-                            self.result(it, 'partial', text)
+                            self.result(it, 'partial', '%s; %s' % (more, text))
                             break
+                        text += '; ' + more
                     self.result(it, 'fixed', text)
                     break
                 if _now() > deadline:
@@ -31122,8 +31897,8 @@ class Engine(object):
                                    'this disk' % (h.name, why, _text(exc)))
             if rep0.get('status') is None and not rep0.get('alive'):
                 return {'done': False, 'problems': [why]}
-            step('  the unpause worker on %s started although its start call failed (%s); waiting for it'
-                 % (h.name, why))
+            feed(u'', h.name, u'unpause worker started after all; waiting for it', u'note',
+                 why=u'its start call failed (%s)' % why)
         deadline = _now() + UNPAUSE_WAIT
         rep = None
         waiting(u'the unpause of tapdisk pid %s on %s' % (it['pid'], h.name))
@@ -31225,10 +32000,14 @@ class Engine(object):
                 if it['sr'] in self.kicked:
                     self.result(it, *self.flag_done(it, 'xe sr-scan uuid=%s was run to start the GC again, but the run '
                                                         'was interrupted before a GC run was seen' % it['sr']))
+                    warn('the GC of SR %s was started again, but the run was interrupted before a GC run was seen: '
+                         'check SMlog on its master' % it['sr'])
                 else:
                     self.result(it, *self.flag_done(it, 'the GC was not started again, because the run was '
                                                         'interrupted: run xe sr-scan uuid=%s once nothing else runs on '
                                                         'the SR' % it['sr']))
+                    warn('the GC of SR %s was not started again, because the run was interrupted: on the pool master, '
+                         'run xe sr-scan uuid=%s once nothing else runs on the SR' % (it['sr'], it['sr']))
                 raise
         for sr in sorted(self.fixed_c10_srs | self.gc_aborted_srs):
             if self.halt or sr in self.kicked:
@@ -31237,8 +32016,8 @@ class Engine(object):
         for sr in self.refused_gcs():
             if self.halt or sr in self.kicked:
                 continue
-            step('  a GC run SM started on SR %s while this run held its GC off found it held and exited; it is '
-                 'started again' % sr)
+            feed(u'', u'', u'GC of %s to be started again' % sr_label(self.item_model(), sr), u'note',
+                 why=u'a GC run SM started on SR %s while this run held its GC off found it held and exited' % sr)
             self.kick(sr, None, True)
 
     def refused_gcs(self):
@@ -31313,7 +32092,8 @@ class Engine(object):
             if st == 'idle':
                 break
             if aborted_only and st == 'running':
-                step('  the GC of SR %s, which this run aborted, runs again (%s)' % (sr, '; '.join(why[:2])))
+                feed(u'', u'', u'GC of %s, aborted by this run, runs again' % sr_label(m, sr), u'ok',
+                     why=u'; '.join(why[:2]))
                 return
             if aborted_only:
                 bad('the GC of SR %s, which this run aborted, was not started again: its state is not established '
@@ -31346,8 +32126,9 @@ class Engine(object):
             note = 'xe sr-scan uuid=%s started the GC (%s)' % (sr, seen)
         if it is not None:
             self.result(it, *self.flag_done(it, note))
-        else:
-            step('  ' + note)
+        elif seen is not None:
+            feed(u'', u'', u'GC of %s started again' % sr_label(m, sr), u'ok',
+                 why=u'by xe sr-scan uuid=%s: %s' % (sr, seen))
 
     def gc_started(self, sr, mu, there):
         deadline = _now() + KICK_WAIT
@@ -31430,9 +32211,9 @@ class Engine(object):
             if holds:
                 self.fence_down(holds)
         if res.get('started'):
-            step('  started xapi on %s: %s' % (h.name, res.get('detail')))
+            feed(u'', h.name, u'xapi started', u'ok', why=_text(res.get('detail') or u''))
         elif res.get('ready'):
-            step('  %s: %s' % (h.name, res.get('detail')))
+            feed(u'', h.name, u'xapi is running', u'ok', why=_text(res.get('detail') or u''))
         if res.get('ready'):
             self.settled[uuid] = True
         else:
@@ -31613,7 +32394,7 @@ def execute(ctx, plan, audits, ha, final):
             warn('the HA settings could not be written to ha.json (%s); the run record keeps them too' % _text(exc))
     save_audits(run_dir, audits)
     say('')
-    step('Run %s: the record is in %s' % (run_id, run_dir))
+    phase(u'run %s, recorded in %s' % (run_id, run_dir))
     _log('info', 'started: %s (python %s)' % (' '.join(sys.argv), PYTHON))
     eng.run()
     return eng
@@ -31865,9 +32646,27 @@ def preflight(opts):
     return ctx
 
 
-def settle_wait(seconds, why='only state that persists is acted on'):
-    step('Waiting %ds before the second audit, so that %s...' % (seconds, why))
-    pause(seconds)
+def settle_wait(seconds, why='only what lasts is fixed'):
+    count_down(u'waiting %d s (%s)' % (seconds, why), seconds)
+
+
+def count_down(text, seconds, interruptible=True):
+    live = Live(text)
+    end = _now() + seconds
+    try:
+        for left in range(int(seconds), 0, -1):
+            live.update(u'%d:%02d left' % (left // 60, left % 60))
+            pause(min(1, max(0, end - _now())), interruptible)
+        rest = end - _now()
+        if rest > 0:
+            pause(rest, interruptible)
+    except (Interrupted, KeyboardInterrupt):
+        live.done(u'stopped')
+        raise
+    except BaseException:
+        live.done(u'FAILED')
+        raise
+    live.done(u'done', format_age(seconds))
 
 
 def scoped_findings(a, opts):
@@ -31929,15 +32728,13 @@ def needs_second(a, opts):
 
 def run_audits(ctx):
     opts = ctx.opts
-    step('Audit 1...')
-    a1 = collect_audit(ctx, 1, first=True)
+    a1 = read_pool(ctx, u'reading the pool', 1, first=True)
     if not needs_second(a1, opts):
-        step('Audit 1 found nothing that could need fixing; no second audit.')
+        phase(u'nothing that could need fixing, so no second read')
         return [a1]
     wait = max(0, opts.settle - ((_now() - a1.mono) if a1.mono is not None else (time.time() - a1.t)))
     settle_wait(int(wait + 0.999))
-    step('Audit 2...')
-    a2 = collect_audit(ctx, 2)
+    a2 = read_pool(ctx, u'reading the pool again', 2)
     return [a1, a2]
 
 
@@ -32141,18 +32938,27 @@ def run_locked(opts, lockfd, busy=False):
         warn(stale)
     if mark:
         error(mark)
-    print_findings(ctx, final, plan, findings_title(opts, u'Findings'))
-    print_plan(ctx, audits[-1], plan, ha)
+    title = findings_title(opts, u'Findings')
+    long_text = findings_lines(final, plan, title) + plan_lines(ctx, audits[-1], plan, ha)
+    long_text += [u'', u'== Evidence of the changes ==']
+    planned = set(id(it) for it in plan)
+    for e in final:
+        if id(e.get('item')) in planned:
+            long_text.append(u'  %d. %s' % (e['item']['seq'], bare_title(e)))
+            long_text.extend(u'       %s' % line for line in e['evidence'])
+    details = None
     try:
-        save_check(audits, final, plan)
+        details = write_details(save_check(audits, final, plan), long_text)
     except Exception as exc:
-        warn('the details of these findings could not be saved (%s), so the evidence of the changes is shown here:'
-             % _text(exc))
-        planned = set(id(it) for it in plan)
-        for e in final:
-            if id(e.get('item')) in planned:
-                for line in e['evidence']:
-                    say(u'    %s' % line)
+        warn('the details of these findings could not be saved (%s), so they are shown here in full' % _text(exc))
+        for line in long_text:
+            say(line)
+    hosts = getattr(model, 'hosts', None)
+    if isinstance(hosts, dict):
+        set_host_names(list(hosts.values()))
+    ctx.first_final = final
+    ctx.plan_top = max([it['seq'] for it in plan] or [0])
+    print_report(ctx, model, final, plan, ha, details, title if title != u'Findings' else None)
     if busy:
         return 3 if (mark or jr) else exit_for(final)
     if jr:
@@ -32184,7 +32990,7 @@ def run_locked(opts, lockfd, busy=False):
     lock_note(asking())
     cycle = ha is not None and any(restarts_xapi(it) for it in plan)
     best = ha_starts(model)[0] if cycle else []
-    if not answer(u'Apply these %d change(s)%s? [yes/no] ' % (len(plan), (
+    if not answer(u'Apply %s%s? [yes/no] ' % (num_list(it['seq'] for it in plan), (
             u', with HA off and on again around the xapi restart(s)%s' % (
                 u' (halted best-effort VM(s) %s kept halted)' % u', '.join(u'"%s"' % v['name_label'] for v in best[:4])
                 if best else u'')) if cycle else u'')):
@@ -32352,12 +33158,9 @@ def apply_checked(ctx, opts, audits, final, plan, ha):
     last = audits[-1] if audits else None
     answered = getattr(ctx, 'answered', None)
     if answered is not None and getattr(last, 'mono', None) is not None and answered - last.mono <= APPLY_FRESH:
-        step('Audit %d ended %ds before the yes, so the pool is not read again as a whole first: each change re-checks '
-             'its own state just before it is made' % (last.n, max(0, int(round(answered - last.mono)))))
         eng = execute(ctx, plan, audits, ha, final)
         return finish(ctx, eng)
-    step('Re-checking everything before the first change...')
-    audits3 = audits + [collect_audit(ctx, len(audits) + 1)]
+    audits3 = audits + [read_pool(ctx, u'the answer came late: reading the pool again first', len(audits) + 1)]
     a3 = audits3[-1]
     final3, plan3 = classify(audits3, opts)
     plan3, ha2 = plan_ha(audits3, plan3, final3)
@@ -32373,23 +33176,25 @@ def apply_checked(ctx, opts, audits, final, plan, ha):
     new = [i for i in plan3 if item_key(i) not in shown]
     if new:
         say(u'')
-        say(u'Not applied - these qualify now but were not shown before:')
+        say(u'Not applied, since they were not shown before (run this again for them):')
         for it in new:
-            say(u'   - %s' % describe_item(a3.model, it))
+            say(u'   -  %-*s  %s' % (_WHO_W[0], host_label(a3.model, it.get('host')), short_item(a3.model, it)))
     if dropped:
         say(u'')
         say(u'No longer applicable, so not applied:')
         why = dict((item_key(e['item']), e) for e in final if e.get('item'))
         for it in dropped:
-            say(u'   %3d. %s' % (it['seq'], describe_item(a3.model, it)))
             e3 = [e for e in final3 if e['key'] == (why.get(item_key(it)) or {}).get('key')]
-            if e3:
-                for line in wrap('now %s: %s' % (e3[0]['verdict'], e3[0]['reason']), 88):
-                    say(u'          %s' % line)
+            say(u'  %2d  %-*s  %s' % (it['seq'], _WHO_W[0], host_label(a3.model, it.get('host')),
+                                    short_item(a3.model, it)))
+            note = (u'now %s: %s' % (dict(ROW_ACTION).get(e3[0]['verdict'], e3[0]['verdict']),
+                                     _text(e3[0]['reason']))) if e3 else u'no longer found'
+            for line in wrap(note, 88):
+                say(u'      %s' % line)
         if not run_:
             say(u'Nothing is left to apply. Nothing was changed.')
             return 1
-        if not answer(u'Apply the remaining %d change(s)? [yes/no] ' % len(run_)):
+        if not answer(u'Apply %s, what is left of the list? [yes/no] ' % num_list(it['seq'] for it in run_)):
             say(u'Nothing was changed.')
             return 1
         why = master_problem(ctx)
@@ -32444,7 +33249,28 @@ def round2_stopped():
     return True
 
 
-def round2(ctx, eng, done, plan, ha):
+def round2_rows(m, items, final):
+    by = dict((id(e.get('item')), e) for e in final or [] if e.get('item') is not None)
+    return [{'n': it['seq'], 'act': u'fix', 'host': host_label(m, it.get('host')),
+             'item': short_hosts(short_item(m, it)),
+             'why': first_clause(short_hosts(by[id(it)]['reason']), WHY_W) if id(it) in by else u''} for it in items]
+
+
+def round2_details(ctx, eng, audit, items, ha, final):
+    try:
+        lines = [u'', u'== Second round =='] + plan_lines(ctx, audit, items, ha)[2:]
+        by = dict((id(e.get('item')), e) for e in final or [] if e.get('item') is not None)
+        for it in items:
+            e = by.get(id(it))
+            if e is not None:
+                lines.append(u'  %d. %s' % (it['seq'], bare_title(e)))
+                lines.extend(u'       %s' % line for line in e['evidence'])
+        say(u' Details: %s' % write_details(eng.run_dir, lines))
+    except Exception as exc:
+        warn('the details of the second round could not be saved (%s)' % _text(exc))
+
+
+def round2(ctx, eng, done, plan, ha, final=None):
     if eng.round2_done or not plan or eng.halt or eng.problems or eng.ha_pending or eng.unsettled() or eng.storage_open:
         return False
     if round2_stopped():
@@ -32456,26 +33282,30 @@ def round2(ctx, eng, done, plan, ha):
         own_ask, new = [], []
     asked = own_ask + new
     cycle = ha is not None and any(restarts_xapi(it) for it in asked)
+    base = max([it['seq'] for it in eng.plan] + [getattr(ctx, 'plan_top', 0) or 0])
+    for i, it in enumerate(auto + own_ask + new):
+        it['seq'] = base + i + 1
+    if auto or asked:
+        parts = ([u'%d change(s) this run made possible' % len(auto)] if auto else []) + \
+            ([u'%d leftover(s) of this run that restart xapi with HA on, so they are asked about' % len(own_ask)]
+             if own_ask else []) + ([u'%d more that qualify now' % len(new)] if new else [])
+        say(u'')
+        phase(u'second round: %s' % u'; '.join(parts))
+        for line in table_lines(round2_rows(m, auto + own_ask + new, final)):
+            say(line)
+        notes = report_notes(ctx, m, auto + asked, ha if cycle else None)
+        say(u'')
+        for note in notes:
+            for i, line in enumerate(wrap(note, 96)):
+                say((u' ' if i == 0 else u'   ') + line)
+        round2_details(ctx, eng, done[-1], auto + own_ask + new, ha if cycle else None, final)
     if asked:
-        if own_ask:
-            say(u'')
-            say(u'These are leftovers of what this run fixed, and restart xapi while HA is on, so they are asked about '
-                u'too:')
-            for it in own_ask:
-                say(u'   - %s' % describe_item(m, it))
-        if new:
-            say(u'')
-            say(u'These qualify now, and are no leftover of what this run fixed:')
-            for it in new:
-                say(u'   - %s' % describe_item(m, it))
-        if cycle:
-            for line in wrap(ha_cycle_text(m), 92):
-                say(u'  %s' % line)
         was = _STOP_NOTE[0]
         _STOP_NOTE[0] = u'the second round will not start; answer the question to end the run'
         lock_note(asking())
-        yes = answer(u'Apply these %d more change(s) too%s? [yes/no] '
-                     % (len(asked), u', with HA off and on again around the xapi restart(s)' if cycle else u''))
+        yes = answer(u'Apply %s too%s? [yes/no] '
+                     % (num_list(it['seq'] for it in asked),
+                        u', with HA off and on again around the xapi restart(s)' if cycle else u''))
         _STOP_NOTE[0] = was
         lock_note('applying the changes (run %s)' % eng.run_id)
         if not yes:
@@ -32491,13 +33321,6 @@ def round2(ctx, eng, done, plan, ha):
         if ha is None:
             return False
     lock_note('applying the changes (run %s, second round)' % eng.run_id)
-    say(u'')
-    step('Round 2: %d change(s) this run made possible%s' % (
-        len(auto) + len(own_ask), (', and %d more' % len(new)) if new else ''))
-    base = max([it['seq'] for it in eng.plan] or [0])
-    for i, it in enumerate(items):
-        it['seq'] = base + i + 1
-        say(u'  %3d. %s' % (it['seq'], describe_item(m, it)))
     eng.ha = ha if ha is not None and any(restarts_xapi(it) for it in items) else None
     eng.j.rec('round2', plan=items, ha=eng.ha.d if eng.ha is not None else None)
     if eng.ha is not None:
@@ -32515,7 +33338,7 @@ def round2(ctx, eng, done, plan, ha):
 
 
 def round2_fresh_ha(ctx, ha):
-    step('The pool was read more than %ds ago: its HA settings are read again before the second round' % APPLY_FRESH)
+    phase(u'reading the pool\'s HA settings again (the pool was read more than %ds ago)' % APPLY_FRESH)
     try:
         ha2 = capture_ha(Model(pool_snapshot(ctx.api)))
     except Exception as exc:
@@ -32529,7 +33352,6 @@ def round2_fresh_ha(ctx, ha):
 
 
 def finish(ctx, eng):
-    step('Final audit...')
     _SETTLING[0] = False
     stopping = _PENDING[0]
     _PENDING[0] = None
@@ -32545,11 +33367,11 @@ def finish(ctx, eng):
     waiting(u'the final audit')
     last = None
     try:
-        b1 = collect_audit(ctx, 101, first=False)
+        b1 = read_pool(ctx, u'reading the pool to check the changes', 101, first=False)
         checkpoint()
         if stopping is None and round2_new(eng, b1, ctx.opts):
-            settle_wait(ctx.opts.settle, 'a second round acts only on state that persists')
-            last = collect_audit(ctx, 102)
+            settle_wait(ctx.opts.settle, u'a second round fixes only what lasts')
+            last = read_pool(ctx, u'reading the pool again, for a second round', 102)
             done = [b1, last]
             final, again = classify(done, ctx.opts)
         else:
@@ -32558,7 +33380,7 @@ def finish(ctx, eng):
             final, again = closing_classify(eng, b1, ctx.opts)
             again = []
         again, ha_next = plan_ha(done, again, final)
-        if stopping is None and round2(ctx, eng, done, again, ha_next):
+        if stopping is None and round2(ctx, eng, done, again, ha_next, final):
             return finish(ctx, eng)
     except Interrupted as exc:
         eng.fail('the final audit was skipped (%s): run the tool again to see the state now' % _text(exc))
@@ -32567,16 +33389,15 @@ def finish(ctx, eng):
         eng.fail('the final audit could not be taken: %s' % _text(exc))
         last, final = None, []
     waiting(None)
-    say(u'')
-    say(u'== Result ==')
     counts = collections.Counter(s for s, _ in eng.results.values())
     shown = last if last is not None else eng.audits[-1]
+    long_text = [u'', u'== Result ==']
     for it in eng.plan:
         status, detail = eng.results.get(it['seq'], ('not-attempted', ''))
-        say(u'  %3d. %-14s %s' % (it['seq'], status, describe_item(shown.model, it)))
+        long_text.append(u'  %3d. %-14s %s' % (it['seq'], status, describe_item(shown.model, it)))
         if detail:
-            for line in wrap(detail, 90):
-                say(u'                      %s' % line)
+            long_text.extend(u'                      %s' % line for line in wrap(detail, 90))
+    print_result(eng, shown.model)
     for sr, (where, t) in sorted(eng.kicked.items()):
         runs, unread = [], []
         for href in (last.model.hosts if last is not None else {}):
@@ -32600,7 +33421,7 @@ def finish(ctx, eng):
             seen = 'not established (SMlog not read on %s)' % ', '.join(sorted(unread))
         else:
             seen = 'no run seen yet (check again later)'
-        say(u'  GC on SR %s since the kick: %s' % (sr, seen))
+        say(u' GC of %s since it was started again: %s' % (sr_label(shown.model, sr), seen))
         before = eng.audits[-1].model if eng.audits else None
         sref0 = before.sr_by_uuid.get(sr) if before is not None else None
         for u in sorted(v['uuid'] for v in (before.vdis.values() if sref0 else [])
@@ -32614,16 +33435,26 @@ def finish(ctx, eng):
                 state = 'still carries relinking: the GC has not relinked it yet'
             else:
                 state = 'relinking removed'
-            say(u'    VDI %s: %s' % (u, state))
+            say(u'   %s: %s' % (disk_label(before, u), state))
     for sr in sorted(set(eng.fixed_c10_srs) - set(eng.kicked) - eng.kick_tried):
         eng.fail('the GC of SR %s was not started again after its activating key(s) were removed, because the run '
                  'stopped first: run xe sr-scan uuid=%s once nothing else runs on the SR' % (sr, sr))
     if last is not None:
-        print_findings(ctx, final, [], findings_title(ctx.opts, u'Final audit'), after=True)
+        long_text += findings_lines(final, [], findings_title(ctx.opts, u'Final audit'), after=True)
+        print_closing(ctx, shown.model, final, set(item_key(i) for i in eng.plan))
         try:
-            save_check([b1] if last is b1 else [b1, last], final, [])
+            write_details(save_check([b1] if last is b1 else [b1, last], final, []),
+                          findings_lines(final, [], findings_title(ctx.opts, u'Final audit'), after=True))
         except Exception as exc:
             warn('the details of the final audit could not be saved: %s' % _text(exc))
+    try:
+        path = write_details(eng.run_dir, long_text)
+        say(u' Details: %s' % path)
+    except Exception as exc:
+        warn('the details of the run could not be saved (%s), so they are shown here in full' % _text(exc))
+        for line in long_text:
+            say(line)
+    say(u' Record: %s' % eng.run_dir)
     open_ = bool(eng.ha_pending) or bool(eng.unsettled()) or bool(eng.storage_open)
     if open_:
         for u, why in sorted(eng.storage_open.items()):
