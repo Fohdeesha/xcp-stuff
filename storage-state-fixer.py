@@ -30,7 +30,7 @@ import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.20'
+VERSION = '2.21'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -69,6 +69,7 @@ TOOLSTACK_SCRIPT = '/opt/xensource/bin/xe-toolstack-restart'
 SM_DIR = '/opt/xensource/sm'
 PLUGIN_DIR = '/etc/xapi.d/plugins'
 PROC = '/proc'
+PROC_DEVICES = '/proc/devices'
 XE = '/opt/xensource/bin/xe'
 SYSTEMCTL = '/usr/bin/systemctl'
 TAPCTL = '/usr/sbin/tap-ctl'
@@ -1840,7 +1841,7 @@ PATH_KEYS = ('STORAGE_DB', 'STORAGE_DPS', 'SXM_DIR', 'SM_BACKEND', 'SM_PHY', 'BL
              'INVENTORY',
              'POOL_CONF', 'STATIC_VDIS',
              'STARTUP_COOKIE', 'INIT_COOKIE', 'TOOLSTACK_LOCK', 'TOOLSTACK_SCRIPT', 'SM_DIR', 'PLUGIN_DIR',
-             'PROC', 'XE', 'SYSTEMCTL', 'TAPCTL', 'XENSTORE_LS', 'DRBDSETUP', 'RPM', 'LVS', 'DMSETUP',
+             'PROC', 'PROC_DEVICES', 'XE', 'SYSTEMCTL', 'TAPCTL', 'XENSTORE_LS', 'DRBDSETUP', 'RPM', 'LVS', 'DMSETUP',
              'XL', 'LOGGER', 'BLKTAP_CTL', 'DEV_SHM', 'DAEMON_LOG', 'USER_LOG', 'RUN_ROOT', 'TWINSTOR_BIN', 'TWINSTOR_LIB', 'TWINSTOR_RUN',
              'POLL', 'STOP_TIMEOUT', 'GONE_WAIT',
              'START_TIMEOUT', 'READY_WAIT', 'ANSWER_WAIT',
@@ -2074,7 +2075,7 @@ def f_phy():
 def proc_devices():
     out = {}
     section = None
-    for line in read_text(PROC + '/devices').splitlines():
+    for line in read_text(PROC_DEVICES).splitlines():
         if line.startswith('Character devices'):
             section = 'c'
         elif line.startswith('Block devices'):
@@ -7645,10 +7646,18 @@ def quiet_problems(x, me, spec):
         if ops:
             busy.append('SR %s, with a disk served here, has %s in progress' % ((srs.get(ref) or {}).get('uuid'),
                                                                                ', '.join(ops)))
+    held_vdis = set(i['vdi'] for i in spec.get('items') or [])
     for ref, vm in x.VM.get_all_records().items():
         ops = sorted(set((vm.get('current_operations') or {}).values()))
         if ops and me in (vm.get('resident_on'), vm.get('scheduled_to_be_resident_on')):
             busy.append('VM "%s" has %s in progress on this host' % (vm.get('name_label'), ', '.join(ops)))
+        if held_vdis and vm.get('is_control_domain') and vm.get('resident_on') == me:
+            for vb in vm.get('VBDs') or []:
+                rec = x.VBD.get_record(vb)
+                vops = sorted(set((rec.get('current_operations') or {}).values()))
+                if vops and rec.get('VDI') not in (None, NULL_REF) and x.VDI.get_uuid(rec['VDI']) in held_vdis:
+                    busy.append('dom0 VBD %s of disk %s has %s in progress' % (rec.get('uuid'), x.VDI.get_uuid(
+                        rec['VDI']), ', '.join(vops)))
     mine = bounded(gc_holds_here, SCAN_BUDGET, set(spec.get('gc_held') or ()), spec.get('run_id'))
     for ref, t in x.task.get_all_records().items():
         if t['status'] != 'pending' or t['name_label'] in HOUSEKEEPING_TASKS:
@@ -8066,7 +8075,37 @@ def plan_from_file(obj, spec):
         if named:
             raise Failed('an errors record carries %s, which this tool does not know and which names %s, so removing '
                          'the datapath alone could leave xapi a stale record of it' % (', '.join(named), dp))
+        held = (item.get('held') or {}).get('dps') or {}
+        if item.get('held'):
+            if not held:
+                raise Failed('%s of VDI %s was planned with datapaths that stay, but names none' % (dp, vdi))
+            if guest or gone or want != ['Attached', 'RO']:
+                raise Failed('%s of VDI %s was planned with datapaths that stay, which this tool does only for an '
+                             'Attached RO dom0 datapath' % (dp, vdi))
+            now = dict((k, list(v)) for k, v in e.get('dps', {}).items() if k != dp)
+            if canon(now) != canon(held):
+                raise Failed('VDI %s holds %s next to %s now, where %s were planned to stay' % (
+                    vdi, canon(now), dp, canon(held)))
+            for odp, hst in sorted(held.items()):
+                if list(hst) not in (LIVE_RO, DEAD_RO):
+                    raise Failed('%s of VDI %s was planned to stay as %s, which this tool never plans'
+                                 % (odp, vdi, canon(hst)))
+                if list(hst) == LIVE_RO and (vdi, odp) not in backed:
+                    raise Failed('%s of VDI %s, which stays, is not backed by an attached dom0 VBD now' % (odp, vdi))
+                if list(hst) == DEAD_RO and (vdi, odp) in backed:
+                    raise Failed('%s of VDI %s, which stays as a dead datapath, is backed by an attached dom0 VBD now'
+                                 % (odp, vdi))
+                if odp in (e.get('leaked') or []):
+                    raise Failed('%s of VDI %s, which stays, is listed in leaked now' % (odp, vdi))
+            if not [o for o, hst in held.items() if list(hst) == LIVE_RO]:
+                raise Failed('%s of VDI %s was planned with no Activated RO datapath of the disk staying' % (dp, vdi))
+            ops, bad = teardown_ops(e.get('dps'), dp)
+            if bad is not None or ops:
+                raise Failed('removing %s of VDI %s would now make xapi ask SM for %s' % (
+                    dp, vdi, ' and '.join(ops) if bad is None else 'an illegal change'))
         for odp, st in e.get('dps', {}).items():
+            if odp in held:
+                continue
             if (vdi, odp) in backed:
                 raise Failed('%s of VDI %s is backed by an attached dom0 VBD' % (odp, vdi))
             if DOM0_DP_RE.match(odp) and st[0] == 'Activated' and odp != dp and not gone:
@@ -8157,6 +8196,32 @@ def stopped_quiet(spec):
         time.sleep(1)
 
 
+def held_problems(item, rows, back, phy):
+    vdi = item['vdi']
+    want = [list(item['held']['tap'])]
+    target = None
+    try:
+        target = os.readlink(phy)
+    except OSError:
+        pass
+    got = [[r['pid'], r['minor']] for r in image_rows(rows, vdi, target)]
+    if got != want:
+        return ['the tapdisks serving %s, whose other datapaths stay, are %s now, not pid %s minor %s' % (
+            vdi, ', '.join('pid %s minor %s' % tuple(g) for g in got) or 'none', want[0][0], want[0][1])]
+    try:
+        st = os.stat(back)
+    except OSError as exc:
+        return ['the backend node %s of %s, whose other datapaths stay, cannot be read: %s' % (back, vdi, _text(exc))]
+    try:
+        tapmaj = proc_devices().get(('b', 'tapdev'))
+    except Exception as exc:
+        return ['the block device majors cannot be read: %s' % _text(exc)]
+    if not stat.S_ISBLK(st.st_mode) or tapmaj is None or \
+            [os.major(st.st_rdev), os.minor(st.st_rdev)] != [tapmaj, want[0][1]]:
+        return ['the backend node %s of %s is not tap minor %s now' % (back, vdi, want[0][1])]
+    return []
+
+
 def post_stop_problems(spec):
     late, busy = stopped_quiet(spec)
     if late or busy:
@@ -8183,6 +8248,12 @@ def post_stop_problems(spec):
         phy = os.path.join(SM_PHY, sr, vdi)
         target = None
         if item.get('shared'):
+            continue
+        if item.get('held'):
+            try:
+                problems.extend(held_problems(item, rows, back, phy))
+            except Exception as exc:
+                problems.append('what serves %s, whose other datapaths stay, cannot be checked: %s' % (vdi, _text(exc)))
             continue
         if os.path.lexists(back):
             problems.append('%s exists now' % back)
@@ -12632,6 +12703,9 @@ class HostView(object):
         rows = [r for r in self.tap_vdis.get(vdi_uuid, []) if r is not exclude]
         if rows:
             return rows, None
+        return self.doubt(sr_type, vdi_uuid, sr_uuid)
+
+    def doubt(self, sr_type, vdi_uuid, sr_uuid=None):
         young = self.young_taps()
         if self.unmapped and all(r['pid'] in young for r in self.unmapped):
             r = self.unmapped[0]
@@ -14269,7 +14343,7 @@ def eval_clients(a, opts):
         if hv.doc is None or not hv.live:
             continue
         miss = xlog_state(hv)
-        if miss and hv.xlog is not None:
+        if miss and hv.xlog is not None and hv.xlog.get('error'):
             out.append(ev(('ENV', 'xlog', h['uuid']), 'C17', INFO, h['uuid'], 'xensource.log on %s' % h['name_label'],
                           '%s, so who asked for exports and migrations there is known only in part' % miss))
         if hv.xlog and not hv.xlog.get('error'):
@@ -14522,7 +14596,7 @@ def eval_dps(a, opts):
                         continue
                     if gate is None:
                         gate = host_gate(a, href, opts, outage=True)
-                    out.append(eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate))
+                    out.append(eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate, steady, backed))
                 else:
                     e = eval_guest_dp(a, opts, hv, dp, cl, sr, vdi, st)
                     if e is not None and not judged:
@@ -14571,8 +14645,117 @@ def not_judged(a, hv, dp, sr, key, vdi, st, why):
               ['state %s' % canon(st)] + unknown[:2])
 
 
+LIVE_RO = ['Activated', 'RO']
+DEAD_RO = ['Attached', 'RO']
+
+
+def held_live(held):
+    return sorted(k for k, v in held['dps'].items() if list(v) == LIVE_RO)
+
+
+def held_text(hv, held):
+    out = ['%s (Activated RO, dom0 VBD %s)' % (odp, ', '.join(held['vbds'].get(odp) or []) or '?')
+           for odp in held_live(held)]
+    dead = sorted(k for k in held['dps'] if k not in held_live(held))
+    if dead:
+        out.append('next to %s (Attached RO, which no VBD backs either)' % ', '.join(dead))
+    return ', '.join(out)
+
+
+def held_odd(hv, sr, vdi, sr_type, held):
+    out = []
+    rows = [r for r in hv.taps or [] if [r['pid'], r['minor']] == list(held['tap'])]
+    ph = (hv.phy or {}).get((sr, vdi)) if hv.phy_list is not None else None
+    if hv.phy_list is not None and not ph:
+        out.append('no phy link of the disk was found on %s, although its activation makes one' % hv.name)
+    elif ph and rows and ph.get('target') and \
+            not (path_variants(ph['target']) & path_variants(rows[0].get('path') or '')):
+        out.append('its phy link names %s, while tapdisk pid %s has %s open' % (ph['target'], rows[0]['pid'],
+                                                                               rows[0].get('path')))
+    if sr_type in LVM_SR_TYPES and hv.blockmap is not None and \
+            not [n for n in lv_dm_names(sr, vdi) if n in (hv.blockmap.get('dm') or {})]:
+        out.append('its LV is not active on %s, although tapdisk pid %s serves the disk' % (hv.name, held['tap'][0]))
+    if sr_type in LVM_SR_TYPES and hv.smrefs is not None:
+        rc = (hv.smrefs.get('lvm-' + sr) or {}).get(vdi)
+        if rc != '0 1':
+            out.append('SM counts the activation of its LV on %s as %s, where one activation for a tapdisk reads "0 1"'
+                       % (hv.name, canon(rc)))
+    return out
+
+
+def sibling_hold(a, hv, dp, sr, vdi, st, sr_type, steady, backed=frozenset()):
+    entry = sdb_entry(hv, sr, vdi) or {}
+    dps = dict((k, list(v)) for k, v in (entry.get('dps') or {}).items())
+    others = sorted(k for k in dps if k != dp)
+    if not others or list(st) != DEAD_RO:
+        return None, []
+    m = a.model
+    why = []
+    if sr_type not in PATH_SR_TYPES:
+        why.append('it is on a %s SR' % (sr_type or 'unknown'))
+    leaked = set(entry.get('leaked') or [])
+    dom0 = m.dom0_of(hv.href)
+    vbds = {}
+    for odp in others:
+        if not DOM0_DP_RE.match(odp):
+            why.append('%s is not a dom0 datapath' % odp)
+        elif odp in leaked:
+            why.append('%s is listed in leaked' % odp)
+        elif dps[odp] == DEAD_RO and (vdi, odp) not in backed:
+            continue
+        elif dps[odp] != LIVE_RO:
+            why.append('%s is %s%s' % (odp, ' '.join(dps[odp]), ', and a dom0 VBD is attached on it'
+                                       if (vdi, odp) in backed else ''))
+        elif (vdi, odp) not in steady:
+            why.append('no dom0 VBD read attached in both pool reads backs %s' % odp)
+        else:
+            got, modes = [], []
+            for vbd in m.vbds.values():
+                if vbd['VM'] != dom0 or not vbd['currently_attached'] or \
+                        (m.vdis.get(vbd['VDI']) or {}).get('uuid') != vdi:
+                    continue
+                try:
+                    if 'vbd/0/' + dom0_dp_name(vbd['userdevice']) == odp:
+                        got.append(vbd['uuid'])
+                        modes.append(vbd.get('mode'))
+                except ValueError:
+                    continue
+            if len(got) != 1:
+                why.append('%d attached dom0 VBDs of the disk are named %s' % (len(got), odp))
+            elif modes != ['RO']:
+                why.append('dom0 VBD %s behind %s is %s, not RO' % (got[0], odp, modes[0]))
+            vbds[odp] = sorted(got)
+    if not vbds and not why:
+        why.append('none of its other datapaths there is Activated for an attached dom0 VBD')
+    if dp in leaked:
+        why.append('%s is listed in leaked' % dp)
+    ops, bad = teardown_ops(dps, dp)
+    if bad is not None or ops:
+        why.append('removing it would make xapi ask SM to %s' % (' and '.join(ops) if bad is None else 'go from %s to %s'
+                                                                  % (' '.join(bad[0]), ' '.join(bad[1]) if bad[1] else
+                                                                     'Detached')))
+    rows, twhy = hv.serving(sr_type, vdi)
+    tap = None
+    if rows is None:
+        why.append('which tapdisks serve it is not established')
+    elif len(rows) != 1:
+        why.append('%d tapdisks serve it on %s' % (len(rows), hv.name))
+    elif rows[0]['state'] is None or rows[0]['state'] & ~LOG_DROPPED:
+        why.append('its tapdisk pid %s is in state %s' % (rows[0]['pid'], tap_state_text(rows[0]['state'])))
+    else:
+        tap = [rows[0]['pid'], rows[0]['minor']]
+        ns, node, at = hv.node_state(sr, vdi)
+        if ns != 'own' or [at['pid'], at['minor']] != tap:
+            why.append('its backend node is not the one of tapdisk pid %s (%s)' % (tap[0], ns))
+    if hv.phy_list is None:
+        why.append('the phy links on %s were not read' % hv.name)
+    if why:
+        return None, why
+    return {'dps': dict((k, dps[k]) for k in others), 'vbds': vbds, 'tap': tap}, []
+
+
 def dom0_dp_proofs(a, hv, dp, sr, vdi, sr_type, vref, naming, selfcheck, evidence, edit=True, leaked_ok=False,
-                   planned=None):
+                   planned=None, held=None):
     m = a.model
     problems, unknowns, waits = [], [], []
     plan = (planned or {}).get('plan') or {}
@@ -14592,20 +14775,34 @@ def dom0_dp_proofs(a, hv, dp, sr, vdi, sr_type, vref, naming, selfcheck, evidenc
             unknowns.append(text)
     if vref and m.vdis[vref].get('current_operations'):
         waits.append('the VDI has %s in progress' % ', '.join(sorted(set(m.vdis[vref]['current_operations'].values()))))
-    rows, why = hv.serving(sr_type, vdi)
-    if rows is None:
-        tap_why(why, unknowns, waits)
+    if held:
+        evidence.append('tapdisk pid %s minor %s serves the disk on %s, with its backend node on that minor, for %s: '
+                        'xapi works out SM\'s calls for a disk from all its datapaths on a host, and with the Activated '
+                        'one%s staying, removing this Attached RO one changes nothing it would ask of SM (its own '
+                        'teardown of this one alone would make no SM call), so nothing SM holds for the disk there '
+                        '(tapdisk, backend node, phy link%s) is touched'
+                        % (held['tap'][0], held['tap'][1], hv.name, held_text(hv, held),
+                           's' if len(held_live(held)) > 1 else '', ', LV activation' if sr_type in LVM_SR_TYPES else ''))
+        evidence.extend(held_odd(hv, sr, vdi, sr_type, held))
+        none, why = hv.doubt(sr_type, vdi)
+        if none is None:
+            text = 'besides tapdisk pid %s: %s' % (held['tap'][0], why.replace('that none serves', 'that no other serves'))
+            tap_why(Later(text) if isinstance(why, Later) else text, unknowns, waits)
     else:
-        rows = [r for r in rows if not (closed and [r['pid'], r['minor']] == [closed['pid'], closed['minor']])]
-        if rows:
-            problems.append('tapdisk pid %s minor %s serves it on this host' % (rows[0]['pid'], rows[0]['minor']))
+        rows, why = hv.serving(sr_type, vdi)
+        if rows is None:
+            tap_why(why, unknowns, waits)
+        else:
+            rows = [r for r in rows if not (closed and [r['pid'], r['minor']] == [closed['pid'], closed['minor']])]
+            if rows:
+                problems.append('tapdisk pid %s minor %s serves it on this host' % (rows[0]['pid'], rows[0]['minor']))
     if hv.backend is None:
         unknowns.append('backend nodes not read')
-    elif (sr, vdi) in hv.back_node and not plan.get('node'):
+    elif (sr, vdi) in hv.back_node and not plan.get('node') and not held:
         problems.append('a backend node exists for it on this host')
     if hv.phy_list is None:
         unknowns.append('phy links not read')
-    elif (sr, vdi) in hv.phy and not plan.get('phy'):
+    elif (sr, vdi) in hv.phy and not plan.get('phy') and not held:
         problems.append('a phy link exists for it on this host')
     if vref:
         for r, vbd in vdi_vbds(m, vref):
@@ -14644,7 +14841,7 @@ def dom0_dp_proofs(a, hv, dp, sr, vdi, sr_type, vref, naming, selfcheck, evidenc
         else:
             evidence.append('xapi lists it as leaked: it retries its teardown before every attach of the VDI on this '
                             'host')
-    if sr_type in LVM_SR_TYPES:
+    if sr_type in LVM_SR_TYPES and not held:
         if hv.smrefs is None:
             unknowns.append('the SM refcounts on this host were not read: %s' % hv.why('smrefs'))
         else:
@@ -14773,7 +14970,7 @@ def drbd_unnamed_proof(a, hv, vdi):
                        ('; LINSTOR\'s own %s left aside' % ', '.join(own)) if own else '')), None
 
 
-def eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate):
+def eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate, steady=frozenset(), backed=frozenset()):
     m = a.model
     dup = len(cl) >= 2
     cls = 'C01' if dup else 'C02'
@@ -14802,7 +14999,19 @@ def eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate):
         return ev(key, cls, REPORT, hv.uuid, title,
                   'it is %s with no attached dom0 VBD behind it; only Attached or Activated datapaths with nothing '
                   'left behind them are removed' % canon(st), evidence)
-    problems, unknowns, waits = dom0_dp_proofs(a, hv, dp, sr, vdi, sr_type, vref, naming, selfcheck, evidence)
+    held, held_why = (sibling_hold(a, hv, dp, sr, vdi, st, sr_type, steady, backed) if dup and vref is not None
+                      else (None, []))
+    if held_why:
+        evidence.append('the disk has other datapath(s) on %s, which do not account for what SM holds of it there: %s'
+                        % (hv.name, '; '.join(held_why[:4])))
+    problems, unknowns, waits = dom0_dp_proofs(a, hv, dp, sr, vdi, sr_type, vref, naming, selfcheck, evidence,
+                                               held=held)
+    dom0 = m.dom0_of(hv.href)
+    busy = sorted('%s (%s)' % (vbd['uuid'], ', '.join(sorted(set(vbd['current_operations'].values()))))
+                  for vbd in m.vbds.values() if vbd['VM'] == dom0 and vbd.get('current_operations') and
+                  (m.vdis.get(vbd['VDI']) or {}).get('uuid') == vdi)
+    if busy:
+        waits.append('dom0 VBD %s of the disk on %s is being plugged or unplugged' % (', '.join(busy), hv.name))
     if list(st) != ['Attached', 'RO']:
         if sr_type == 'linstor':
             problems.append('it is %s on a LINSTOR SR, where this tool edits storage.db only for Attached RO '
@@ -14817,7 +15026,16 @@ def eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate):
                             'instead' % hv.name)
     soft, stale, taps = restart_gates(a, opts, hv, gate, problems, unknowns, waits, evidence)
     verdict, reason, later = verdict_later(problems, unknowns, waits, soft)
-    if verdict == FIX:
+    if verdict == FIX and held:
+        reason = ('the disk stays in use on %s through %s, and removing this Attached RO datapath changes nothing SM '
+                  'holds; xapi\'s own teardown cannot remove it (another VDI claims the same name), so it is removed '
+                  'from storage.db with xapi stopped on %s, and the other datapath(s) of the disk are left as they are'
+                  % (hv.name, held_text(hv, held), hv.name))
+        if origin:
+            reason += '; it is most likely what a refused activation for an export by %s left' % origin[0]
+        if later:
+            reason += later_text(hv.name, later)
+    elif verdict == FIX:
         reason = ('nothing on %s serves or holds it, and no attached dom0 VBD names it; xapi\'s own teardown cannot '
                   'remove it (%s), so it is removed from storage.db with xapi stopped on %s'
                   % (hv.name, '; '.join(via) if via else 'another VDI claims the same name' if dup else
@@ -14829,6 +15047,8 @@ def eval_dom0_dp(a, opts, hv, dp, cl, sr, vdi, st, naming, selfcheck, gate):
             reason += later_text(hv.name, later)
     item = {'cls': cls, 'phase': 'S', 'action': 'storage-db', 'host': hv.uuid, 'sr': sr, 'vdi': vdi, 'dp': dp,
             'state': st}
+    if held:
+        item['held'] = held
     evidence.extend(strip_note(item, hv, strip_risk(a, hv, [(sr, vdi, dp)])))
     if stale:
         item['stale_keys'] = sorted(set(s[2] for s in stale))
@@ -19554,12 +19774,6 @@ def eval_taps(a, opts):
             dp = name.replace('-', '/', 2) if name.startswith('vbd-') else name if UUID_RE.match(name) else None
             if vdi and dp and not any(vdi in (cl[1], cl[3]) for cl in hv.claim.get(dp, [])):
                 out.append(eval_dps_record(a, hv, name, dp, f))
-        errs = len(((hv.sdb or {}).get('obj') or {}).get('errors') or [])
-        if errs:
-            out.append(ev(('C16', 'errors', hv.uuid), 'C16', INFO, hv.uuid, 'C16 storage.db errors on %s' % hv.name,
-                          '%d past storage errors are recorded; never edited' % errs,
-                          roll=('past storage errors recorded in storage.db (never edited)',
-                                '%s: %d error(s)' % (hv.name, errs), None)))
     return out
 
 
@@ -27789,13 +28003,15 @@ class Engine(object):
         spec = {'run_id': self.run_id, 'host_uuid': h.uuid, 'hostname': hv.identity['hostname'],
                 'attempt': attempt, 'is_master': h.is_master,
                 'items': [dict({'sr': it['sr'], 'vdi': it['vdi'], 'dp': it['dp'], 'state': it.get('state') or
-                                ['Attached', 'RO'], 'lvm': hv.sr_type(it['sr']) in LVM_SR_TYPES and not it.get('shared')},
+                                ['Attached', 'RO'], 'lvm': hv.sr_type(it['sr']) in LVM_SR_TYPES and not it.get('shared')
+                                and not it.get('held')},
                                **dict({'gone': True} if it.get('gone') else {},
                                       **dict({'guest': True, 'domid': it['domid'],
                                               'vols': hv.linstor_vols(it['sr'], it['vdi'])
                                               if hv.sr_type(it['sr']) == 'linstor' and not it.get('shared') else []}
                                              if it.get('guest') else {},
-                                             **({'shared': it['shared']} if it.get('shared') else {}))))
+                                             **dict({'shared': it['shared']} if it.get('shared') else {},
+                                                    **({'held': it['held']} if it.get('held') else {})))))
                           for it in items],
                 'resync': [{'vm': it['vm'], 'domid': it['domid']} for it in resyncs if it['action'] == 'resync'],
                 'adopt': [{'vm': it['vm'], 'domid': it['domid']} for it in resyncs if it['action'] == 'adopt'],
@@ -27998,8 +28214,11 @@ class Engine(object):
             if left > max(1, before.get(it['dp'], 0) - planned[it['dp']]):
                 self.result(it, 'failed', '%s still has %d claimants' % (it['dp'], left))
                 raise Failed('%s on %s has more claimants than this run left it' % (it['dp'], h.name))
-            note = ('; %s still has %d other claimant(s) this run did not judge removable' % (it['dp'], left)
-                    if left > 1 else '')
+            live = len([c for c in cv.claim.get(it['dp'], []) if (c[1], it['dp']) in set(map(tuple, backed))])
+            note = ('; %s still has %d other claimant(s) this run did not judge removable%s'
+                    % (it['dp'], left, (' (%d of them live)' % live) if live else '') if left > 1 else '')
+            if it.get('held'):
+                note += self.held_after(h, cv, it)
             self.result(it, 'fixed', 'removed; backup %s on %s%s' % (stat_.get('backup'), h.name, note))
         grown = sorted(dp for dp, cl in cv.claim.items() if len(cl) > 1 and len(cl) > before.get(dp, 0))
         if grown:
@@ -29359,6 +29578,27 @@ class Engine(object):
                      % (vu, ', '.join(op for op, why in left), '; '.join('%s: %s' % x for x in left), '; '.join(
                          'xe vm-param-remove uuid=%s param-name=blocked-operations param-key=%s' % (vu, op)
                          for op, why in left)))
+
+    def held_after(self, h, cv, it):
+        held = it['held']
+        e = sdb_entry(cv, it['sr'], it['vdi']) or {}
+        dps = dict((k, list(v)) for k, v in (e.get('dps') or {}).items())
+        live = held_live(held)
+        moved = sorted(odp for odp in live if dps.get(odp) != LIVE_RO or odp in (e.get('leaked') or []))
+        rows = cv.ident_rows(it['vdi']) if cv.taps is not None else None
+        taps = None if rows is None else [[r['pid'], r['minor']] for r in rows]
+        names = ', '.join(live)
+        if not moved and taps == [list(held['tap'])]:
+            return '; %s of the disk, which stayed, read%s as before, served by tapdisk pid %s' % (
+                names, '' if len(live) > 1 else 's', held['tap'][0])
+        text = ('%s of VDI %s on %s, which the edit left in place, now read%s %s, and %s: the edit did not touch '
+                'them; check what else acted on the disk' % (
+                    names, it['vdi'], h.name, '' if len(live) > 1 else 's',
+                    ', '.join('%s %s' % (odp, ' '.join(dps[odp]) if odp in dps else 'gone') for odp in live),
+                    'the tapdisks on %s were not read back' % h.name if taps is None else
+                    'tapdisk(s) serving it: %s' % (', '.join('pid %s minor %s' % tuple(t) for t in taps) or 'none')))
+        warn(text)
+        return '; ' + text
 
     def shared_still(self, h, it, vbd, risky):
         try:
