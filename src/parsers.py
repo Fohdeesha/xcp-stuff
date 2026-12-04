@@ -1691,6 +1691,160 @@ def backup_runners(jobs, schedules, pool_uuid, vm_uuids, sr_uuids):
     return (xoa or not proxies), proxies
 
 
+# --------------------------------------------------------------------------------------
+# XO backup jobs that read XOSTOR disks over NBD
+# --------------------------------------------------------------------------------------
+# NBD on XOSTOR is not supported yet: it has left LINSTOR resources stuck deleting or
+# inconsistent, tapdisks open or paused, datapaths left activated. XO only reads over NBD
+# in a delta job (IncrementalXapi; FullXapi never does) whose effective settings have
+# preferNbd - job-wide settings[''], then settings[<schedule id>], then settings[<vm uuid>]
+# (@xen-orchestra/backups VmsXapi.mjs, _Abstract.mjs) - and only when the pool has a
+# network with NBD on; with none, it falls back to a plain export.
+
+_POWER_STATES = {"running": "Running", "halted": "Halted", "paused": "Paused",
+                 "suspended": "Suspended"}
+
+
+def xo_value_match(pattern, value):
+    """xen-orchestra packages/value-matcher match(), whole: what a smart-mode job's VM
+    pattern is evaluated with, against XO's VM object. An array pattern matches an array
+    value when each subpattern matches some element; an object pattern needs every key
+    present and matching. Raises ValueError where XO's own evaluation would throw."""
+    if isinstance(pattern, list):
+        return isinstance(value, list) and all(
+            any(xo_value_match(sub, v) for v in value) for sub in pattern)
+    if isinstance(pattern, dict):
+        if len(pattern) == 1:
+            key = list(pattern)[0]
+            if key in ("__and", "__or"):
+                if not isinstance(pattern[key], list):
+                    raise ValueError("%s is not a list" % key)
+                hits = [xo_value_match(p, value) for p in pattern[key]]
+                return all(hits) if key == "__and" else any(hits)
+            if key == "__not":
+                return not xo_value_match(pattern["__not"], value)
+        if not isinstance(value, dict):
+            return False
+        for key, sub in pattern.items():
+            if key not in value or not xo_value_match(sub, value[key]):
+                return False
+        return True
+    if isinstance(value, (dict, list)):
+        return False
+    return pattern == value
+
+
+def xostor_vms(raw, pool_uuid):
+    """The pool's VMs with a disk on an XOSTOR SR, as the part of XO's VM object a smart
+    pattern can be matched against - from the collector's xostor_nbd fact."""
+    on_xostor = set(raw.get("vdis") or [])
+    wanted = set()
+    for rec in parse_xe_records(raw.get("vbds") or "", start_key="vm-uuid"):
+        if rec.get("vdi-uuid") in on_xostor and rec.get("vm-uuid"):
+            wanted.add(rec["vm-uuid"])
+    vms = []
+    for rec in parse_xe_records(raw.get("vms") or ""):
+        if rec.get("uuid") not in wanted:
+            continue
+        tags = [t.strip() for t in (rec.get("tags") or "").split(";") if t.strip()]
+        state = rec.get("power-state") or ""
+        vms.append({"type": "VM", "id": rec["uuid"], "uuid": rec["uuid"],
+                    "$pool": pool_uuid, "name_label": rec.get("name-label") or "",
+                    "tags": tags, "power_state": _POWER_STATES.get(state, state)})
+    return sorted(vms, key=lambda v: (v["name_label"].lower(), v["uuid"]))
+
+
+def nbd_networks(text):
+    """Names of the networks with NBD on (purpose nbd or insecure_nbd)."""
+    names = []
+    for rec in parse_xe_records(text or ""):
+        purposes = [p.strip() for p in (rec.get("purpose") or "").split(";")]
+        if "nbd" in purposes or "insecure_nbd" in purposes:
+            names.append(rec.get("name-label") or rec.get("uuid") or "?")
+    return names
+
+
+# the VM fields xo-web and XO 6 build smart patterns from; a pattern over anything else
+# could still be matched, but not against what this run read
+_SMART_KEYS = ("type", "$pool", "tags", "power_state")
+
+
+def _job_has_vm(vms, vm):
+    """True/False/None: does a job's `vms` select this VM? XO's own selection for smart
+    mode, xo:no-bak tag included (xo-server backups-ng/index.mjs)."""
+    ids = xo_simple_ids(vms)
+    if ids is not None:
+        return vm["uuid"] in ids
+    if not isinstance(vms, dict) or any(k not in _SMART_KEYS for k in vms):
+        return None     # a complex-matcher expression, or a filter this run cannot match
+    if any(t.split("=", 1)[0] == "xo:no-bak" for t in vm["tags"]):
+        return False
+    pattern = dict(vms)
+    pattern["type"] = "VM"
+    try:
+        return xo_value_match(pattern, vm)
+    except ValueError:
+        return None
+
+
+def _prefer_nbd(settings, schedule_ids, vm_uuid):
+    """Is preferNbd on for this VM in one of the job's running schedules? schedule_ids
+    None (schedules unreadable): any schedule entry that turns it on counts."""
+    def entry(key):
+        e = settings.get(key) if isinstance(settings, dict) else None
+        return e if isinstance(e, dict) else {}
+    base = entry("").get("preferNbd")
+    vm_value = entry(vm_uuid).get("preferNbd")
+    if schedule_ids is None:
+        keys = [k for k in (settings or {}) if k not in ("", vm_uuid)]
+        candidates = [base] + [entry(k).get("preferNbd") for k in keys
+                               if "preferNbd" in entry(k)]
+    else:
+        candidates = [entry(s).get("preferNbd", base) for s in schedule_ids] or [base]
+    if vm_value is not None:
+        return bool(vm_value)
+    return any(bool(c) for c in candidates)
+
+
+def xostor_nbd_jobs(jobs, schedules, vms):
+    """The delta backup jobs that read some of these XOSTOR VMs with preferNbd on.
+
+    Each: {name, id, vms: [names it surely backs up with NBD], maybe: bool - a pattern
+    that could not be matched here, with NBD on}. Only jobs with an enabled schedule;
+    every job when the schedules could not be read."""
+    by_job = None
+    if schedules is not None:
+        by_job = {}
+        for s in schedules:
+            if s.get("enabled") is True or s.get("enabled") == "true":
+                by_job.setdefault(s.get("jobId"), []).append(s.get("id"))
+    found = []
+    for job in jobs:
+        if job.get("type") != "backup" or job_field(job, "mode") != "delta":
+            continue
+        schedule_ids = None
+        if by_job is not None:
+            schedule_ids = by_job.get(job.get("id"))
+            if not schedule_ids:
+                continue
+        settings = job_field(job, "settings")
+        settings = settings if isinstance(settings, dict) else {}
+        pattern = job_field(job, "vms")
+        names, maybe = [], False
+        for vm in vms:
+            if not _prefer_nbd(settings, schedule_ids, vm["uuid"]):
+                continue
+            hit = _job_has_vm(pattern, vm)
+            if hit:
+                names.append(vm["name_label"] or vm["uuid"])
+            elif hit is None:
+                maybe = True
+        if names or maybe:
+            found.append({"name": job.get("name") or job.get("id") or "?",
+                          "id": job.get("id") or "", "vms": names, "maybe": maybe and not names})
+    return sorted(found, key=lambda j: j["name"].lower())
+
+
 def http_proxy_address(url):
     """host[:port] of a server record's httpProxy URL - never the credentials it may
     carry - or '' when there is none. A URL that will not parse is shown as set rather

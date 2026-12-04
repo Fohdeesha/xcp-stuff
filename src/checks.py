@@ -1810,6 +1810,58 @@ def xostor_in_use(pool):
     return info("XOSTOR In Use", "Yes")
 
 
+NBD_XOSTOR_RISK = ("NBD backups of XOSTOR disks are not supported yet. Left on, they have "
+                   "left LINSTOR resources stuck deleting or inconsistent, tapdisks left "
+                   "open or paused, and datapaths left activated.")
+
+
+def xostor_nbd_backups(pool, read_jobs):
+    """XO delta backup jobs that read this pool's XOSTOR VMs with NBD on.
+
+    read_jobs() -> ((jobs, why), (schedules, why)) from XO's database; it is only passed
+    from XOA, the one place that has the jobs."""
+    key = "XOSTOR NBD Backups"
+    f = pool.fact("xostor_nbd")
+    if not f.ok:
+        return unknown(key, "Unknown (%s)" % f.error)
+    uuid = pool.fact("pool_uuid")
+    vms = parsers.xostor_vms(f.value, uuid.value if uuid.ok else "")
+    if not vms:
+        return ok(key, "No (no VM has a disk on XOSTOR)")
+    (jobs, why), (schedules, sched_why) = read_jobs()
+    if why:
+        return unknown(key, "Unknown (could not read XO's backup jobs: %s)" % why)
+    found = parsers.xostor_nbd_jobs(jobs, None if sched_why else schedules, vms)
+    if not found:
+        return ok(key, "No")
+    nets = parsers.nbd_networks(f.value.get("networks"))
+
+    sure = any(not j["maybe"] for j in found)
+    text = "%s, %d Job(s) - See Below" % ("Yes" if sure else "Maybe", len(found))
+
+    lines = [NBD_XOSTOR_RISK,
+             "Turn off 'Use NBD protocol to transfer disk if available' in these jobs "
+             "(job-wide, and in any schedule or VM that overrides it):", ""]
+    for j in found:
+        lines.append("  %s  (job %s)" % (j["name"], j["id"]))
+        if j["maybe"]:
+            lines.append("      its VM selection could not be matched here - it may include "
+                         "XOSTOR VMs")
+        for name in j["vms"]:
+            lines.append("      " + name)
+    lines.append("")
+    if nets:
+        lines.append("NBD is on for network(s) %s in this pool, so these backups do go "
+                     "over NBD." % ", ".join("'%s'" % n for n in nets))
+    else:
+        lines.append("No network in this pool has NBD on, so XO falls back to a plain export "
+                     "for now - these jobs start using NBD as soon as one does.")
+    if sched_why:
+        lines.append("XO's schedules could not be read (%s), so disabled jobs are listed too."
+                     % sched_why)
+    return flag(key, text).with_detail(key, "\n".join(lines))
+
+
 def xostor_ram(hosts):
     """Every XOSTOR node's dom0 RAM against XOSTOR_MIN_RAM_GB - every node runs DRBD and a
     LINSTOR satellite. It judged only the host the pool questions were asked of, so a

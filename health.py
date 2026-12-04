@@ -2288,6 +2288,160 @@ def backup_runners(jobs, schedules, pool_uuid, vm_uuids, sr_uuids):
     return (xoa or not proxies), proxies
 
 
+# --------------------------------------------------------------------------------------
+# XO backup jobs that read XOSTOR disks over NBD
+# --------------------------------------------------------------------------------------
+# NBD on XOSTOR is not supported yet: it has left LINSTOR resources stuck deleting or
+# inconsistent, tapdisks open or paused, datapaths left activated. XO only reads over NBD
+# in a delta job (IncrementalXapi; FullXapi never does) whose effective settings have
+# preferNbd - job-wide settings[''], then settings[<schedule id>], then settings[<vm uuid>]
+# (@xen-orchestra/backups VmsXapi.mjs, _Abstract.mjs) - and only when the pool has a
+# network with NBD on; with none, it falls back to a plain export.
+
+_POWER_STATES = {"running": "Running", "halted": "Halted", "paused": "Paused",
+                 "suspended": "Suspended"}
+
+
+def xo_value_match(pattern, value):
+    """xen-orchestra packages/value-matcher match(), whole: what a smart-mode job's VM
+    pattern is evaluated with, against XO's VM object. An array pattern matches an array
+    value when each subpattern matches some element; an object pattern needs every key
+    present and matching. Raises ValueError where XO's own evaluation would throw."""
+    if isinstance(pattern, list):
+        return isinstance(value, list) and all(
+            any(xo_value_match(sub, v) for v in value) for sub in pattern)
+    if isinstance(pattern, dict):
+        if len(pattern) == 1:
+            key = list(pattern)[0]
+            if key in ("__and", "__or"):
+                if not isinstance(pattern[key], list):
+                    raise ValueError("%s is not a list" % key)
+                hits = [xo_value_match(p, value) for p in pattern[key]]
+                return all(hits) if key == "__and" else any(hits)
+            if key == "__not":
+                return not xo_value_match(pattern["__not"], value)
+        if not isinstance(value, dict):
+            return False
+        for key, sub in pattern.items():
+            if key not in value or not xo_value_match(sub, value[key]):
+                return False
+        return True
+    if isinstance(value, (dict, list)):
+        return False
+    return pattern == value
+
+
+def xostor_vms(raw, pool_uuid):
+    """The pool's VMs with a disk on an XOSTOR SR, as the part of XO's VM object a smart
+    pattern can be matched against - from the collector's xostor_nbd fact."""
+    on_xostor = set(raw.get("vdis") or [])
+    wanted = set()
+    for rec in parse_xe_records(raw.get("vbds") or "", start_key="vm-uuid"):
+        if rec.get("vdi-uuid") in on_xostor and rec.get("vm-uuid"):
+            wanted.add(rec["vm-uuid"])
+    vms = []
+    for rec in parse_xe_records(raw.get("vms") or ""):
+        if rec.get("uuid") not in wanted:
+            continue
+        tags = [t.strip() for t in (rec.get("tags") or "").split(";") if t.strip()]
+        state = rec.get("power-state") or ""
+        vms.append({"type": "VM", "id": rec["uuid"], "uuid": rec["uuid"],
+                    "$pool": pool_uuid, "name_label": rec.get("name-label") or "",
+                    "tags": tags, "power_state": _POWER_STATES.get(state, state)})
+    return sorted(vms, key=lambda v: (v["name_label"].lower(), v["uuid"]))
+
+
+def nbd_networks(text):
+    """Names of the networks with NBD on (purpose nbd or insecure_nbd)."""
+    names = []
+    for rec in parse_xe_records(text or ""):
+        purposes = [p.strip() for p in (rec.get("purpose") or "").split(";")]
+        if "nbd" in purposes or "insecure_nbd" in purposes:
+            names.append(rec.get("name-label") or rec.get("uuid") or "?")
+    return names
+
+
+# the VM fields xo-web and XO 6 build smart patterns from; a pattern over anything else
+# could still be matched, but not against what this run read
+_SMART_KEYS = ("type", "$pool", "tags", "power_state")
+
+
+def _job_has_vm(vms, vm):
+    """True/False/None: does a job's `vms` select this VM? XO's own selection for smart
+    mode, xo:no-bak tag included (xo-server backups-ng/index.mjs)."""
+    ids = xo_simple_ids(vms)
+    if ids is not None:
+        return vm["uuid"] in ids
+    if not isinstance(vms, dict) or any(k not in _SMART_KEYS for k in vms):
+        return None     # a complex-matcher expression, or a filter this run cannot match
+    if any(t.split("=", 1)[0] == "xo:no-bak" for t in vm["tags"]):
+        return False
+    pattern = dict(vms)
+    pattern["type"] = "VM"
+    try:
+        return xo_value_match(pattern, vm)
+    except ValueError:
+        return None
+
+
+def _prefer_nbd(settings, schedule_ids, vm_uuid):
+    """Is preferNbd on for this VM in one of the job's running schedules? schedule_ids
+    None (schedules unreadable): any schedule entry that turns it on counts."""
+    def entry(key):
+        e = settings.get(key) if isinstance(settings, dict) else None
+        return e if isinstance(e, dict) else {}
+    base = entry("").get("preferNbd")
+    vm_value = entry(vm_uuid).get("preferNbd")
+    if schedule_ids is None:
+        keys = [k for k in (settings or {}) if k not in ("", vm_uuid)]
+        candidates = [base] + [entry(k).get("preferNbd") for k in keys
+                               if "preferNbd" in entry(k)]
+    else:
+        candidates = [entry(s).get("preferNbd", base) for s in schedule_ids] or [base]
+    if vm_value is not None:
+        return bool(vm_value)
+    return any(bool(c) for c in candidates)
+
+
+def xostor_nbd_jobs(jobs, schedules, vms):
+    """The delta backup jobs that read some of these XOSTOR VMs with preferNbd on.
+
+    Each: {name, id, vms: [names it surely backs up with NBD], maybe: bool - a pattern
+    that could not be matched here, with NBD on}. Only jobs with an enabled schedule;
+    every job when the schedules could not be read."""
+    by_job = None
+    if schedules is not None:
+        by_job = {}
+        for s in schedules:
+            if s.get("enabled") is True or s.get("enabled") == "true":
+                by_job.setdefault(s.get("jobId"), []).append(s.get("id"))
+    found = []
+    for job in jobs:
+        if job.get("type") != "backup" or job_field(job, "mode") != "delta":
+            continue
+        schedule_ids = None
+        if by_job is not None:
+            schedule_ids = by_job.get(job.get("id"))
+            if not schedule_ids:
+                continue
+        settings = job_field(job, "settings")
+        settings = settings if isinstance(settings, dict) else {}
+        pattern = job_field(job, "vms")
+        names, maybe = [], False
+        for vm in vms:
+            if not _prefer_nbd(settings, schedule_ids, vm["uuid"]):
+                continue
+            hit = _job_has_vm(pattern, vm)
+            if hit:
+                names.append(vm["name_label"] or vm["uuid"])
+            elif hit is None:
+                maybe = True
+        if names or maybe:
+            found.append({"name": job.get("name") or job.get("id") or "?",
+                          "id": job.get("id") or "", "vms": names, "maybe": maybe and not names})
+    return sorted(found, key=lambda j: j["name"].lower())
+
+
 def http_proxy_address(url):
     """host[:port] of a server record's httpProxy URL - never the credentials it may
     carry - or '' when there is none. A URL that will not parse is shown as set rather
@@ -4662,6 +4816,33 @@ def _backup_scope():
     return scope
 
 
+def _xostor_nbd(sr_uuids):
+    """What an XOA needs to tell which of its NBD backup jobs read XOSTOR disks: the disks
+    on the linstor SRs, the VBDs that plug them into VMs, those VMs' tags and power state
+    (what XO's smart mode matches on), and the networks with NBD turned on, which decide
+    whether XO's preferNbd actually goes over NBD or falls back to a plain export.
+
+    Raw xe output, parsed report-side. One failed call fails the whole fact: half of the
+    chain cannot say which VMs are on XOSTOR."""
+    vdis = []
+    for sr in sr_uuids:
+        r = xe(["vdi-list", "sr-uuid=" + sr, "params=uuid", "--minimal"])
+        if not r.ok:
+            return err("xe vdi-list sr-uuid=%s failed (%s)" % (sr, r.why()))
+        vdis.extend(u.strip() for u in r.out.split(",") if u.strip())
+    value = {"vdis": sorted(set(vdis))}
+    for key, args in (
+            ("vbds", ["vbd-list", "type=Disk", "params=vm-uuid,vdi-uuid"]),
+            ("vms", ["vm-list", "is-control-domain=false", "is-a-snapshot=false",
+                     "is-a-template=false", "params=uuid,name-label,tags,power-state"]),
+            ("networks", ["network-list", "params=uuid,name-label,purpose"])):
+        r = xe(args, canary=False)
+        if not r.ok:
+            return err("xe %s failed (%s)" % (args[0], r.why()))
+        value[key] = r.out
+    return fact(value)
+
+
 def _network_info(network_uuid, want_ips):
     """bond-slave-of for every PIF on a network, plus (for backup) their IPs.
 
@@ -5014,6 +5195,10 @@ def collect_pool(spec, self_uuid):
     # job names VMs and SRs by uuid and nothing on the XOA says which pool one lives in
     if spec.get("backup_scope") and "xo:backupNetwork" in resolved:
         out["backup_scope"] = _backup_scope()
+
+    if sr_uuids and spec.get("xostor_nbd"):
+        # asked for by the XOA only, the one place that has the backup jobs to compare with
+        out["xostor_nbd"] = _xostor_nbd(sr_uuids)
 
     if sr_uuids:
         # xapi's own question first: it needs no controller, and a controller that does
@@ -8682,6 +8867,58 @@ def xostor_in_use(pool):
     return info("XOSTOR In Use", "Yes")
 
 
+NBD_XOSTOR_RISK = ("NBD backups of XOSTOR disks are not supported yet. Left on, they have "
+                   "left LINSTOR resources stuck deleting or inconsistent, tapdisks left "
+                   "open or paused, and datapaths left activated.")
+
+
+def xostor_nbd_backups(pool, read_jobs):
+    """XO delta backup jobs that read this pool's XOSTOR VMs with NBD on.
+
+    read_jobs() -> ((jobs, why), (schedules, why)) from XO's database; it is only passed
+    from XOA, the one place that has the jobs."""
+    key = "XOSTOR NBD Backups"
+    f = pool.fact("xostor_nbd")
+    if not f.ok:
+        return unknown(key, "Unknown (%s)" % f.error)
+    uuid = pool.fact("pool_uuid")
+    vms = parsers.xostor_vms(f.value, uuid.value if uuid.ok else "")
+    if not vms:
+        return ok(key, "No (no VM has a disk on XOSTOR)")
+    (jobs, why), (schedules, sched_why) = read_jobs()
+    if why:
+        return unknown(key, "Unknown (could not read XO's backup jobs: %s)" % why)
+    found = parsers.xostor_nbd_jobs(jobs, None if sched_why else schedules, vms)
+    if not found:
+        return ok(key, "No")
+    nets = parsers.nbd_networks(f.value.get("networks"))
+
+    sure = any(not j["maybe"] for j in found)
+    text = "%s, %d Job(s) - See Below" % ("Yes" if sure else "Maybe", len(found))
+
+    lines = [NBD_XOSTOR_RISK,
+             "Turn off 'Use NBD protocol to transfer disk if available' in these jobs "
+             "(job-wide, and in any schedule or VM that overrides it):", ""]
+    for j in found:
+        lines.append("  %s  (job %s)" % (j["name"], j["id"]))
+        if j["maybe"]:
+            lines.append("      its VM selection could not be matched here - it may include "
+                         "XOSTOR VMs")
+        for name in j["vms"]:
+            lines.append("      " + name)
+    lines.append("")
+    if nets:
+        lines.append("NBD is on for network(s) %s in this pool, so these backups do go "
+                     "over NBD." % ", ".join("'%s'" % n for n in nets))
+    else:
+        lines.append("No network in this pool has NBD on, so XO falls back to a plain export "
+                     "for now - these jobs start using NBD as soon as one does.")
+    if sched_why:
+        lines.append("XO's schedules could not be read (%s), so disabled jobs are listed too."
+                     % sched_why)
+    return flag(key, text).with_detail(key, "\n".join(lines))
+
+
 def xostor_ram(hosts):
     """Every XOSTOR node's dom0 RAM against XOSTOR_MIN_RAM_GB - every node runs DRBD and a
     LINSTOR satellite. It judged only the host the pool questions were asked of, so a
@@ -10288,6 +10525,9 @@ def _pool_spec(controllers, backup_scope=False):
         # the pool's VM and SR uuids, for telling which XO backup jobs touch it - asked
         # only from XOA, the one place that has the jobs to compare them with
         "backup_scope": backup_scope,
+        # the VMs on XOSTOR and the pool's NBD networks, for XOSTOR NBD Backups - same
+        # reason, the jobs are on the XOA
+        "xostor_nbd": backup_scope,
     }
 
 
@@ -11089,6 +11329,10 @@ def pool_status_section(run, rep):
         rep.check("XOSTOR Controller IP", checks.xostor_controller, run.pool, run.host_names)
         rep.check("XOSTOR PrefNic", checks.xostor_pref_nic, run.pool)
         rep.check("XOSTOR QCOW2 VDIs", checks.xostor_qcow2, run.pool)
+        if run.run_env != "host":
+            # the backup jobs are on the XOA, so this is only asked from there
+            rep.check("XOSTOR NBD Backups", checks.xostor_nbd_backups, run.pool,
+                      lambda: (xodb.collection("job"), xodb.collection("schedule")))
 
     rep.check("VLAN 0 Check", checks.vlan0, run.pool)
     rep.check("Migration Network", checks.migration_network, run.pool)
@@ -11604,13 +11848,13 @@ def _module(name, exported):
 config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_REDIS_TIMEOUT'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
-parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_mp_unmapped', '_normalise', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids'])
+parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
 model = _module('model', ['Host', 'Pool'])
 collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
 transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_kill_tree', '_mark_incomplete', '_remote_launch', '_signal_group', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
-checks = _module('checks', ['_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
+checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
 xoa = _module('xoa', ['_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins'])
 report = _module('report', ['Report', '_as_entry'])
 runcmd = _module('runcmd', ['TRANSPORT_FAILED', '_run_one', 'execute'])
