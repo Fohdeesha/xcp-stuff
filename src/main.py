@@ -194,6 +194,9 @@ def _pool_spec(controllers, backup_scope=False):
         # the pool's VM and SR uuids, for telling which XO backup jobs touch it - asked
         # only from XOA, the one place that has the jobs to compare them with
         "backup_scope": backup_scope,
+        # the VMs on XOSTOR and the pool's NBD networks, for XOSTOR NBD Backups - same
+        # reason, the jobs are on the XOA
+        "xostor_nbd": backup_scope,
     }
 
 
@@ -995,6 +998,10 @@ def pool_status_section(run, rep):
         rep.check("XOSTOR Controller IP", checks.xostor_controller, run.pool, run.host_names)
         rep.check("XOSTOR PrefNic", checks.xostor_pref_nic, run.pool)
         rep.check("XOSTOR QCOW2 VDIs", checks.xostor_qcow2, run.pool)
+        if run.run_env != "host":
+            # the backup jobs are on the XOA, so this is only asked from there
+            rep.check("XOSTOR NBD Backups", checks.xostor_nbd_backups, run.pool,
+                      lambda: (xodb.collection("job"), xodb.collection("schedule")))
 
     rep.check("VLAN 0 Check", checks.vlan0, run.pool)
     rep.check("Migration Network", checks.migration_network, run.pool)

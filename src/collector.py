@@ -2219,6 +2219,33 @@ def _backup_scope():
     return scope
 
 
+def _xostor_nbd(sr_uuids):
+    """What an XOA needs to tell which of its NBD backup jobs read XOSTOR disks: the disks
+    on the linstor SRs, the VBDs that plug them into VMs, those VMs' tags and power state
+    (what XO's smart mode matches on), and the networks with NBD turned on, which decide
+    whether XO's preferNbd actually goes over NBD or falls back to a plain export.
+
+    Raw xe output, parsed report-side. One failed call fails the whole fact: half of the
+    chain cannot say which VMs are on XOSTOR."""
+    vdis = []
+    for sr in sr_uuids:
+        r = xe(["vdi-list", "sr-uuid=" + sr, "params=uuid", "--minimal"])
+        if not r.ok:
+            return err("xe vdi-list sr-uuid=%s failed (%s)" % (sr, r.why()))
+        vdis.extend(u.strip() for u in r.out.split(",") if u.strip())
+    value = {"vdis": sorted(set(vdis))}
+    for key, args in (
+            ("vbds", ["vbd-list", "type=Disk", "params=vm-uuid,vdi-uuid"]),
+            ("vms", ["vm-list", "is-control-domain=false", "is-a-snapshot=false",
+                     "is-a-template=false", "params=uuid,name-label,tags,power-state"]),
+            ("networks", ["network-list", "params=uuid,name-label,purpose"])):
+        r = xe(args, canary=False)
+        if not r.ok:
+            return err("xe %s failed (%s)" % (args[0], r.why()))
+        value[key] = r.out
+    return fact(value)
+
+
 def _network_info(network_uuid, want_ips):
     """bond-slave-of for every PIF on a network, plus (for backup) their IPs.
 
@@ -2571,6 +2598,10 @@ def collect_pool(spec, self_uuid):
     # job names VMs and SRs by uuid and nothing on the XOA says which pool one lives in
     if spec.get("backup_scope") and "xo:backupNetwork" in resolved:
         out["backup_scope"] = _backup_scope()
+
+    if sr_uuids and spec.get("xostor_nbd"):
+        # asked for by the XOA only, the one place that has the backup jobs to compare with
+        out["xostor_nbd"] = _xostor_nbd(sr_uuids)
 
     if sr_uuids:
         # xapi's own question first: it needs no controller, and a controller that does
