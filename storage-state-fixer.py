@@ -30,7 +30,7 @@ import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.21'
+VERSION = '2.22'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -21347,11 +21347,13 @@ def eval_gc(a, opts):
             others = [w for w in why if not w.startswith('GC task ') and not w.startswith('but ')]
             if st == 'running' and not others and hv.procs is not None and hv.locks is not None and \
                     hv.units is not None:
+                tids = sorted(t['uuid'] for t in tasks)
                 out.append(ev(('C19', 'task', sr['uuid']), 'C19', REPORT, hv.uuid,
                               'C19 GC task on SR %s with no GC behind it' % m.name_sr(sref),
                               'task %s is pending, but no GC process, lock or unit runs for the SR on %s: a killed GC '
-                              'leaves its task behind, and every check of this SR waits on it. Cancel it with xe '
-                              'task-cancel uuid=%s once you are sure' % (tasks[0]['uuid'], hv.name, tasks[0]['uuid'])))
+                              'leaves its task behind, and every check of this SR waits on it. xapi deletes it 24 h '
+                              'after it was created; xe task-cancel does not end it. %s'
+                              % (tids[0], hv.name, GC_TASK_END % tids[0]), sig=tids))
         if hv.smlog is None:
             continue
         runs = [r for r in hv.smlog.get('gc') or [] if r.get('sr') == sr['uuid']]
@@ -24095,6 +24097,30 @@ def classify(audits, opts):
     return classify_per(audits, opts)[:2]
 
 
+GC_TASK_END = ('No one is left to act on a cancel of such a task. To end it now, mark it failed as SM\'s GC does when '
+               'it ends, on the pool master: python3<<<"X=__import__(\'XenAPI\');s=X.xapi_local();'
+               's.xenapi.login_with_password(\'root\',\'\');x=s.xenapi;'
+               'x.task.set_status(x.task.get_by_uuid(\'%s\'),\'failure\')"')
+
+
+def gc_task_kept(e, per):
+    if list(e['key'][:2]) != ['C19', 'task']:
+        return e
+    if len(per) < 2:
+        return None
+    key = tuple(e['key'])
+    sig = list(e.get('sig') or [])
+    keep = set(sig)
+    for p in per[:-1]:
+        keep &= set((p.get(key) or {}).get('sig') or [])
+    if not keep:
+        return None
+    tid = sorted(keep)[0]
+    if sig and sig[0] != tid:
+        e = dict(e, reason=e['reason'].replace(sig[0], tid), evidence=[x.replace(sig[0], tid) for x in e['evidence']])
+    return dict(e, sig=sorted(keep))
+
+
 def classify_per(audits, opts):
     for a in audits[1:]:
         a.prev = audits[0]
@@ -24112,6 +24138,7 @@ def classify_per(audits, opts):
             e['verdict'] = INFO
             e['reason'] = ('it was not dying in every audit: a domain is briefly dying whenever a VM shuts down. %s'
                            % e['reason'])
+    final = [x for x in (gc_task_kept(e, per) for e in final) if x is not None]
     order = {'S': 0, 'V': 1, 'L': 2, 'F': 3, 'P': 4, 'G': 5, 'H': 6}
     cls_order = {'C04': 1, 'C05': 2, 'C10': 0, 'C09': 1, 'C16': 6, 'C25': 0}
     plan = [e['item'] for e in final if e['verdict'] == FIX and e.get('item')]
