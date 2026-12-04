@@ -30,7 +30,7 @@ import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.22'
+VERSION = '2.23'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -58,6 +58,10 @@ NBD_VBDS = '/var/lib/xapi-nbd/VBDs_to_clean_up'
 SM_LOCK_DIR = '/var/lock/sm'
 SMLOG = '/var/log/SMlog'
 NO_SM_LOG = '/etc/xensource/no_sm_log'
+JOURNALD_CONF = '/etc/systemd/journald.conf'
+JOURNALD_DROPINS = ('/etc/systemd/journald.conf.d', '/run/systemd/journald.conf.d')
+RSYSLOG_CONF = '/etc/rsyslog.conf'
+RSYSLOG_DIR = '/etc/rsyslog.d'
 LOCAL_DB = '/var/lib/xcp/local.db'
 INVENTORY = '/etc/xensource-inventory'
 POOL_CONF = '/etc/xensource/pool.conf'
@@ -1697,6 +1701,8 @@ RE_FAILED_TAG = re.compile(r'Failed to tag vdi ' + RENDER)
 PAUSE_HEADS = ('Pause for ', 'Unpause for ')
 PAUSE_REQ_HEADS = ('Pause request for ', 'Unpause request for ', 'Refresh request for ')
 PAUSE_CALL_HEAD = 'Calling tap-pause on host '
+RE_ADD_TAG = re.compile(r'^Adding tag to: (' + UUID_PAT + r')\s*$')
+TAG_PAUSED_HEADS = ('Paused or host_ref key found', 'Found paused key, aborting')
 RE_DUP_PAUSED = re.compile(r"MAP_DUPLICATE_KEY['\"]?,\s*['\"]VDI['\"],\s*['\"]sm_config['\"],\s*['\"](OpaqueRef:[0-9a-f-]+)"
                            r"['\"],\s*['\"]paused['\"]")
 PREFUSE_WINDOW = 30
@@ -1713,7 +1719,8 @@ PHY_NEEDLES = [b'phy/', b'LINSTOR PhyLink']
 
 def smlog_prefilter(activate, pause, phy):
     extra = ([b'vdi_activate'] if activate else []) + ([b'ause for '] if pause or phy else [])
-    extra += ([b'ause request for ', b'efresh request for ', b'Calling tap-pause on host'] if pause else []) + \
+    extra += ([b'ause request for ', b'efresh request for ', b'Calling tap-pause on host', b'Adding tag to: ',
+               b'Paused or host_ref key found', b'Found paused key'] if pause else []) + \
         (PHY_NEEDLES if phy else [])
     return re.compile(b'|'.join(SMLOG_NEEDLES + tuple(extra)))
 
@@ -4469,6 +4476,54 @@ def scan_log_phy(path, now, sink, deadline, stats=None):
             sink(ev)
 
 
+def gap_text(path, want):
+    num = log_number(path)
+    missing = SMLOG if want == 0 else SMLOG + '.1' if want == 1 else '%s.%d.gz' % (SMLOG, want)
+    try:
+        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(os.stat(path).st_mtime))
+    except OSError:
+        when = None
+    if num is not None and num < want:
+        return '%s is out of sequence (number %d was expected next), so it and the files older than it were not read' % (
+            path, want)
+    return '%s is missing, so %s%s and the files older than it were not read' % (
+        missing, path, ' (last written %s)' % when if when else '')
+
+
+SMLOG_HOLE = 900
+SMLOG_SPAN = 40 * 86400
+
+
+def smlog_coverage(read):
+    full = []
+    for f in read:
+        if f.get('only'):
+            break
+        full.append(f)
+    xs = []
+    for i, f in enumerate(full):
+        first, mt = f.get('first'), f.get('mtime')
+        older = full[i + 1].get('mtime') if i + 1 < len(full) else None
+        if first is not None and mt is not None and (first > mt + SMLOG_HOLE or first < mt - SMLOG_SPAN or
+                                                     (older is not None and first < older - SMLOG_HOLE)):
+            first = None
+        xs.append(first if first is not None else mt)
+    out, cut = None, None
+    for i, f in enumerate(full):
+        if i and xs[i - 1] is not None and f.get('mtime') is not None and f['mtime'] < xs[i - 1] - SMLOG_HOLE:
+            cut = ('%s was last written %s before the first line of the newer file, so the files from it on are not '
+                   'counted' % (f.get('path'), format_age(xs[i - 1] - f['mtime'])))
+            break
+        if xs[i] is None:
+            return None, cut
+        out = xs[i] if out is None else min(out, xs[i])
+    return out, cut
+
+
+def smlog_covers(read):
+    return smlog_coverage(read)[0]
+
+
 def log_number(path):
     if path == SMLOG:
         return 0
@@ -4789,6 +4844,7 @@ class SmlogFile(object):
         self.lock_sr = {}
         self.unpausing = {}
         self.preq_open = {}
+        self.tagging = {}
         self.phy_fall = False
         for name in SMLOG_LISTS:
             setattr(self, name, [])
@@ -4812,8 +4868,8 @@ class SmlogFile(object):
                 bool(s.activate) != bool(old['activate']) or not s.phy <= old['phy'] or \
                 (doc.get('phy_fall') and s.phy != old['phy']):
             return False
-        keep = {'relink': s.relink, 'pause': s.pause, 'preq': s.pause, 'ptaken': s.pause, 'phy': s.phy,
-                'activate': s.activate}
+        keep = {'relink': s.relink, 'pause': s.pause, 'preq': s.pause, 'ptaken': s.pause, 'pseen': s.pause,
+                'phy': s.phy, 'activate': s.activate}
         for k, evs in sorted((doc.get('events') or {}).items()):
             kind, _, subject = k.partition(':')
             if kind not in keep or subject in keep[kind]:
@@ -4865,6 +4921,23 @@ class SmlogFile(object):
             o = self.preq_open.get(pid)
             if o is not None and t is not None and o[1] is not None and 0 <= t - o[1] <= PREFUSE_WINDOW:
                 self.events['ptaken:' + o[0]].append([t, text[len(PAUSE_CALL_HEAD):].strip()[:80], pid])
+            return
+        m = RE_ADD_TAG.match(text) if text.startswith('Adding tag to: ') else None
+        if m:
+            if m.group(1) in s.pause:
+                self.tagging[pid] = (m.group(1), t)
+            else:
+                self.tagging.pop(pid, None)
+            return
+        if text.startswith(TAG_PAUSED_HEADS):
+            o = self.tagging.pop(pid, None)
+            stood = text.startswith(TAG_PAUSED_HEADS[1]) or "'paused'" in text
+            if stood and o is not None and t is not None and o[1] is not None and 0 <= t - o[1] <= PREFUSE_WINDOW:
+                evs = self.events['pseen:' + o[0]]
+                if len(evs) >= 2 and evs[-1][2] == pid and evs[-2][2] == pid:
+                    evs[-1] = [t, 'activate', pid]
+                else:
+                    evs.append([t, 'activate', pid])
             return
         if 'MAP_DUPLICATE_KEY' in msg and t is not None:
             md = RE_DUP_PAUSED.search(msg)
@@ -5170,7 +5243,7 @@ CACHE_ROOT = '/run/storage-state-fixer/cache'
 CACHE_KEEP = 12 * 3600
 CACHE_MAX = 64 << 20
 CACHE_ITEM_MAX = 8 << 20
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 CACHE_NAME = re.compile(r'^[0-9A-Za-z][0-9A-Za-z-]{7,63}$')
 
 
@@ -5427,19 +5500,24 @@ PREQ_PIDS = 40
 
 
 def pause_refusals(events, pdup):
-    by_pid = collections.defaultdict(list)
-    for t, pid, ref in pdup:
-        by_pid[pid].append((t, ref))
-    out = {}
+    reqs = collections.defaultdict(list)
     for k, evs in events.items():
         if not k.startswith('preq:'):
             continue
         for t, kind, pid in evs:
-            if kind != 'pause' or t is None:
-                continue
-            refs = sorted(set(r for t2, r in by_pid.get(pid, ()) if t2 is not None and 0 <= t2 - t <= PREFUSE_WINDOW))
-            if refs:
-                out.setdefault('prefused:' + k[len('preq:'):], []).append([t, ' '.join(refs), pid])
+            if kind == 'pause' and t is not None:
+                reqs[pid].append((t, k[len('preq:'):]))
+    hit = collections.defaultdict(set)
+    for t2, pid, ref in pdup:
+        if t2 is None:
+            continue
+        near = [x for x in reqs.get(pid, ()) if 0 <= t2 - x[0] <= PREFUSE_WINDOW]
+        if near:
+            t, u = max(near)
+            hit[(u, t, pid)].add(ref)
+    out = {}
+    for (u, t, pid), refs in sorted(hit.items()):
+        out.setdefault('prefused:' + u, []).append([t, ' '.join(sorted(refs)), pid])
     return out
 
 
@@ -5449,6 +5527,82 @@ def unrefused_pause(events, pdup, v):
         return False
     refused = set((e[0], e[2]) for e in pause_refusals({'preq:' + v: evs}, pdup).get('prefused:' + v, []))
     return any((e[0], e[2]) not in refused for e in evs)
+
+
+RE_RSYSLOG_SYSSOCK = re.compile(r'SysSock\.RateLimit\.Interval\s*=\s*"?\s*(\d+)', re.I)
+
+
+def conf_texts(paths):
+    out = []
+    for path in paths:
+        try:
+            out.append((path, read_text(path)))
+        except EnvironmentError as exc:
+            if not gone(exc):
+                raise
+    return out
+
+
+def journald_ratelimit():
+    drop = []
+    for d in JOURNALD_DROPINS:
+        drop.extend(os.path.join(d, n) for n in _listdir(d) if n.endswith('.conf'))
+    interval = burst = None
+    for path, text in conf_texts([JOURNALD_CONF] + sorted(drop, key=os.path.basename)):
+        section = None
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line[0] in '#;':
+                continue
+            if line.startswith('['):
+                section = line
+                continue
+            k, _, val = line.partition('=')
+            if section != '[Journal]':
+                continue
+            if k.strip() in ('RateLimitInterval', 'RateLimitIntervalSec'):
+                interval = val.strip()
+            elif k.strip() == 'RateLimitBurst':
+                burst = val.strip()
+    if (interval is not None and re.match(r'^0+(?:[a-z]*)$', interval)) or (burst is not None and
+                                                                           re.match(r'^0+$', burst)):
+        return None
+    return 'journald may drop lines (RateLimitInterval=%s, RateLimitBurst=%s)' % (
+        interval if interval is not None else 'unset, 30s by default', burst if burst is not None else
+        'unset, 1000 by default')
+
+
+def rsyslog_ratelimit():
+    paths = [RSYSLOG_CONF] + sorted(os.path.join(RSYSLOG_DIR, n) for n in _listdir(RSYSLOG_DIR) if n.endswith('.conf'))
+    val = None
+    for path, text in conf_texts(paths):
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split()
+            if parts[0].lower() == '$systemlogratelimitinterval' and len(parts) > 1:
+                val = parts[1]
+                continue
+            m = RE_RSYSLOG_SYSSOCK.search(line)
+            if m:
+                val = m.group(1)
+    if val is not None and re.match(r'^0+$', val):
+        return None
+    return 'rsyslog may drop lines from its system socket (%s)' % (
+        'SystemLogRateLimitInterval %s' % val if val is not None else 'no SystemLogRateLimitInterval 0 is set')
+
+
+def syslog_ratelimit():
+    why = []
+    for fn in (journald_ratelimit, rsyslog_ratelimit):
+        try:
+            w = fn()
+        except (EnvironmentError, ValueError) as exc:
+            w = 'its rate limits were not read (%s)' % (_text(exc) or type(exc).__name__)
+        if w:
+            why.append(w)
+    return '; '.join(why) or None
 
 
 def smlog_scan(q):
@@ -5501,7 +5655,8 @@ def smlog_scan(q):
         num = log_number(path)
         if num is None or num != (log_number(files[i - 1]) + 1 if i else 0):
             complete = all_read = False
-            stopped = 'the rotated files are not numbered in sequence at %s' % path
+            stopped = gap_text(path, (log_number(files[i - 1]) + 1) if i and log_number(files[i - 1]) is not None
+                               else 0)
             break
         fs = scan.file(num, phy_only)
         mode = 'phy' if phy_only else 'full'
@@ -5546,7 +5701,9 @@ def smlog_scan(q):
             stopped = '%s could not be read (%s)' % (path, _text(exc) or type(exc).__name__)
             break
         scan.commit(fs)
-        read.append(dict({'path': path, 'ino': st.st_ino, 'size': st.st_size, 'mtime': st.st_mtime},
+        firsts = (stats.get('firsts') or [])[mark[2]:]
+        read.append(dict({'path': path, 'ino': st.st_ino, 'size': st.st_size, 'mtime': st.st_mtime,
+                          'first': max(firsts) if firsts else None},
                          **({'only': 'phy'} if phy_only else {})))
     if rotated:
         complete = all_read = False
@@ -5603,6 +5760,7 @@ def smlog_scan(q):
             drbd = fact(f_drbd, vols)
     events = dict(scan.events)
     events.update(prefused)
+    coverage = smlog_coverage(read)
     return {'files': read, 'all_files': len(files), 'complete': complete, 'all_read': all_read, 'stopped': stopped,
             'rotated': rotated, 'lossy': lossy, 'events': events,
             'gc': sorted(kept.values(), key=lambda r: r['first']), 'refusals': collapse_refusals(scan.refusals),
@@ -5610,7 +5768,8 @@ def smlog_scan(q):
             'notap': scan.notap[-50:], 'failed_tag': scan.failed_tag[-200:], 'now': now, 'pids': pids_,
             'snaps': scan.snaps[-2000:], 'leaf': leaf, 'speed': speed_logs(),
             'drbd': drbd, 'oldest': None if stats.get('nofirst') or not stats.get('firsts') else min(stats['firsts']),
-            'cache': cache.report()}
+            'covers': coverage[0], 'cover_cut': coverage[1], 'ratelimit': syslog_ratelimit(),
+            'asked_pause': sorted(scan.pause), 'cache': cache.report()}
 
 
 def rotated_files(base):
@@ -15863,10 +16022,138 @@ def later_join(prefix, items):
     return Later(text) if items and all(isinstance(x, Later) for x in items) else text
 
 
+KEY_SKEW = 120
+
+
+def smlog_asked(h2, vu):
+    asked = (h2.smlog or {}).get('asked_pause')
+    return asked is None or vu in asked
+
+
+def smlog_reach(a, h2):
+    c = (h2.smlog or {}).get('covers')
+    if not isinstance(c, (int, float)) or isinstance(c, bool):
+        return None
+    return max(0, host_time(h2, a) - c)
+
+
+def reach_text(a, h2):
+    r = smlog_reach(a, h2)
+    why = (h2.smlog or {}).get('stopped')
+    if why == 'out of time':
+        why = 'the read of the older files ran out of time'
+    cut = (h2.smlog or {}).get('cover_cut')
+    if cut:
+        why = '%s; %s' % (why, cut) if why else cut
+    return 'the SMlog of %s reaches back %s%s' % (h2.name, format_age(r) if r is not None else 'to a time that was not read',
+                                                  ' (%s)' % why if why else '')
+
+
+def key_seen(a, views, vu, refused):
+    out = [(r['age'], r['h'].name, 'refused') for r in refused]
+    for h2 in views:
+        now = host_time(h2, a)
+        for e in ((h2.smlog or {}).get('events') or {}).get('pseen:' + vu) or []:
+            if isinstance(e[0], (int, float)) and not isinstance(e[0], bool):
+                out.append((now - e[0], h2.name, 'activate'))
+    return sorted(out, key=lambda x: -x[0])
+
+
+def seen_text(seen):
+    acts = [x for x in seen if x[2] == 'activate']
+    if not acts:
+        return None
+    by = collections.OrderedDict()
+    for x in sorted(acts, key=lambda x: x[1]):
+        by.setdefault(x[1], []).append(x[0])
+    return '; '.join('activations of this uuid on %s found the key and gave up (SM\'s "Paused or host_ref key found"), '
+                     'from %s ago to %s ago' % (name, format_age(max(ages)), format_age(min(ages)))
+                     for name, ages in by.items())
+
+
+def setter_waits(a, v, sr, views, reach_age, near, busy):
+    m = a.model
+    chain = vdi_chain(m, [v['uuid']])
+    unknowns, waits = [], []
+    for h2 in views:
+        if h2.procs is None:
+            if h2.href not in near:
+                unknowns.append('the processes on %s were not read, so whether the SM process that paused it still '
+                                'runs is not established' % h2.name)
+            continue
+        now = host_time(h2, a)
+        for p in h2.procs:
+            argv = p.get('argv') or []
+            if not p.get('sm') or os.path.basename(sm_script(argv) or '') in SM_CHORES:
+                continue
+            if any(_text(x).endswith('cleanup.py') for x in argv) or (h2.href, p.get('pid')) in busy:
+                continue
+            uu = set(p.get('uuids') or ())
+            if uu and sr['uuid'] not in proc_srs(m, p) and not uu & chain:
+                continue
+            if h2.href in near and not sm_housekeeping(argv) and sm_touches(p, chain, sr['uuid']) and \
+                    not any(_text(x).endswith('cleanup.py') for x in argv):
+                continue
+            start = p.get('start')
+            age = now - start if isinstance(start, (int, float)) and not isinstance(start, bool) else None
+            if age is None or age + KEY_SKEW >= reach_age:
+                waits.append(Later('SM process %d on %s (%s) %s, before the oldest SMlog line read for it, and still '
+                                   'runs: it may be the one that paused it'
+                                   % (p['pid'], h2.name, sm_what(argv), 'started %s ago' % format_age(age)
+                                      if age is not None else 'started at a time that was not read')))
+    return unknowns, waits
+
+
+def key_age_proof(a, v, sr, views, partial, refused, near, busy):
+    other = ' other than refused ones' if refused else ''
+    lossy = [h2.name for h2 in views if (h2.smlog or {}).get('lossy')]
+    if lossy:
+        return ['%s exists on %s, so SM processes there log nothing, and that no "Pause request for" line for it%s is '
+                'found proves nothing' % (NO_SM_LOG, ', '.join(sorted(lossy)), other)], [], [], None
+    dropped = sorted((h2.name, (h2.smlog or {}).get('ratelimit')) for h2 in views if (h2.smlog or {}).get('ratelimit'))
+    if dropped:
+        return ['SM lines can be dropped on %s, so that no "Pause request for" line for it%s is found proves nothing'
+                % ('; '.join('%s (%s)' % x for x in dropped), other)], [], [], None
+    reach = [(smlog_reach(a, h2), h2) for h2 in views]
+    blind = sorted(h2.name for r, h2 in reach if r is None)
+    if blind or not reach:
+        return ['how far back the SMlog of %s reaches was not read, so who paused it is not established'
+                % ', '.join(blind or ['any host'])], [], [], None
+    shortest, sh = min(reach, key=lambda x: (x[0], x[1].name))
+    seen = key_seen(a, views, v['uuid'], refused)
+    cut = sorted(partial, key=lambda h2: h2.name)
+    if cut and not seen:
+        return ['no "Pause request for" line for it%s was found, %s, and nothing shows how long the key has stood (no '
+                'pause request for it was refused and no activation of it found the key), so who paused it is not '
+                'established' % (other, '; '.join(reach_text(a, h2) for h2 in cut))], [], [], None
+    unknowns, waits = setter_waits(a, v, sr, views, shortest, near, busy)
+    evidence = []
+    if cut:
+        evidence.append('no "Pause request for" line for it%s is in the SMlog of any host that has its SR, as far back as '
+                        'each was read (%s; %s): SM logs every pause request it makes, so whoever set the key did so '
+                        'more than %s ago, and it already stood %s ago (on %s)'
+                        % (other, '; '.join(reach_text(a, h2) for h2 in cut),
+                           'each other host\'s SMlog was read whole' if len(cut) < len(views) else
+                           'no host\'s SMlog was read whole', format_age(shortest), format_age(seen[0][0]),
+                           seen[0][1]))
+    else:
+        evidence.append('no "Pause request for" line for it%s is in any SMlog of the hosts that have its SR, which reach '
+                        'back at least %s (%s): the key is older than all of them' % (other, format_age(shortest), sh.name))
+    st = seen_text(seen)
+    if st:
+        evidence.append(st)
+    gone = ('no SM process that could have set it (a snapshot, a CBT change, an SR scan undoing a GC journal) and '
+            'started more than %s ago, before the shortest of those SMlog reaches, still runs on %s (the run holds the '
+            'GC of the SR off itself): whoever set it is gone'
+            % (format_age(shortest), ', '.join(sorted(h2.name for h2 in views))))
+    return unknowns, waits, evidence, gone
+
+
 def paused_stale(a, opts, hv, vref, tap, attached_ok=False):
     m = a.model
     v = m.vdis[vref]
     problems, unknowns, waits, evidence = [], [], [], []
+    gone = None
     smc = v['sm_config']
     sref = v['SR']
     sr = m.srs.get(sref)
@@ -15924,17 +16211,26 @@ def paused_stale(a, opts, hv, vref, tap, attached_ok=False):
     waits.extend(sw)
     unknowns.extend(su)
     evidence.extend(sn)
-    hist, unread, partial = [], [], []
+    hist, unread, unasked, partial, views = [], [], [], [], []
     for href in sorted(set(m.plugged_hosts(sref)) | set([hv.href]) | (set([mref]) if mref else set())):
         h2 = a.view(href)
         if not h2.live or h2.smlog is None:
             unread.append(h2.name)
             continue
-        if h2.smlog.get('complete') is not True:
-            partial.append(h2.name)
+        if not smlog_asked(h2, v['uuid']):
+            unasked.append(h2.name)
+            continue
+        views.append(h2)
+        if h2.smlog.get('complete') is not True or h2.smlog.get('cover_cut'):
+            partial.append(h2)
         hist.extend(pause_history(a, h2, v['uuid']))
     if unread:
-        unknowns.append('SMlog on %s was not read, so who works on the VDI is not established' % ', '.join(unread))
+        unknowns.append('SMlog on %s was not read, so who works on the VDI is not established'
+                        % ', '.join(sorted(unread)))
+    if unasked:
+        unknowns.append('the SMlog of %s was read without this disk among the ones asked about, so who works on the VDI '
+                        'there is not established' % ', '.join(sorted(unasked)))
+        unread.extend(unasked)
     inflight = request_waits(hist)
     waits.extend(inflight)
     refused = [r for r in hist if r['outcome'] == 'refused']
@@ -15952,13 +16248,13 @@ def paused_stale(a, opts, hv, vref, tap, attached_ok=False):
             evidence.append('its last pause request that was not refused was made %s ago on %s by pid %d, which is gone%s'
                             % (format_age(r['age']), r['h'].name, r['pid'],
                                ' (it set the key: it went on to call tap-pause)' if r['taken'] else ''))
-    elif partial:
-        unknowns.append('no "Pause request for" line for it%s was found, and not every rotated SMlog on %s was read, so '
-                        'who paused it is not established' % (' other than refused ones' if refused else '',
-                                                                ', '.join(partial)))
     elif not unread:
-        evidence.append('no "Pause request for" line for it%s is in any SMlog of the hosts that have its SR: the key is '
-                        'older than all of them' % (' other than refused ones' if refused else ''))
+        busy = set((r['h'].href, r['pid']) for r in hist if r['outcome'] == 'open' and r['alive'] is True)
+        ku, kw, ke, gone = key_age_proof(a, v, sr, views, partial, refused, set([hv.href] + ([mref] if mref else [])),
+                                         busy)
+        unknowns.extend(ku)
+        waits.extend(kw)
+        evidence.extend(ke)
     if mref is not None:
         mv = a.view(mref)
         parent = v['sm_config'].get('vhd-parent')
@@ -15977,6 +16273,9 @@ def paused_stale(a, opts, hv, vref, tap, attached_ok=False):
         p2, u2 = chain_problems(a, mv, v, sr)
         problems.extend(p2)
         unknowns.extend(u2)
+    unknowns, waits = uniq(unknowns), uniq(waits)
+    if gone and not problems and not unknowns and not waits:
+        evidence.append(gone)
     return problems, unknowns, waits, evidence
 
 
@@ -24629,14 +24928,15 @@ def candidates_round2(a, opts):
         if hv.claim is not None:
             backed, _ = dom0_backed(a, href)
             for dp, cl in hv.claim.items():
-                if not GUEST_DP_RE.match(dp):
+                guest = GUEST_DP_RE.match(dp)
+                if not guest and not SXM_DP_RE.match(dp):
                     continue
                 for sr, vdi, st, key in cl:
                     if backed is not None and (vdi, dp) in backed:
                         continue
                     sref = m.sr_by_uuid.get(sr)
                     t = m.srs[sref]['type'] if sref else None
-                    if dp.split('/')[1] != '0':
+                    if not guest or guest.group(1) != '0':
                         if t in LVM_SR_TYPES:
                             q[href]['vgs'].add('VG_XenStorage-' + sr)
                             for dm, pre in zip(lv_dm_names(sr, vdi), ('VHD-', 'LV-', 'QCOW2-')):
@@ -24646,7 +24946,7 @@ def candidates_round2(a, opts):
                             if row['pid'] is not None:
                                 q[href]['taplog'][str(row['pid'])] = \
                                     ((hv.tapinfo or {}).get(str(row['pid'])) or {}).get('start')
-                    if t is None or t == 'linstor':
+                    if guest and (t is None or t == 'linstor'):
                         if t is None or smlog_names_wanted(m, hv, sr, vdi):
                             q[href]['smlog']['phy'].add(vdi)
                         q[href]['smlog']['drbd'] = True
@@ -25176,6 +25476,29 @@ def bare_title(e):
     return t[len(e['cls']) + 1:] if t.startswith(e['cls'] + ' ') else t
 
 
+def check_details_lines(ctx, audit, final, plan, ha, title):
+    out = findings_lines(final, plan, title) + plan_lines(ctx, audit, plan, ha)
+    out += [u'', u'== Evidence of the changes ==']
+    planned = set(id(it) for it in plan)
+    for e in final:
+        if id(e.get('item')) in planned:
+            out.append(u'  %d. %s' % (e['item']['seq'], bare_title(e)))
+            out.extend(u'       %s' % line for line in e['evidence'])
+    return out + other_evidence_lines(final, planned)
+
+
+def other_evidence_lines(final, planned):
+    out = []
+    words = dict(ROW_ACTION)
+    for e in final:
+        if id(e.get('item')) in planned or not e.get('evidence'):
+            continue
+        out.extend(paragraph(e['cls'], u'%s: %s' % (words.get(e['verdict'], e['verdict']), bare_title(e))))
+        for line in e['evidence']:
+            out.extend((u'         ' if i else u'       - ') + x for i, x in enumerate(wrap(_text(line), 91)))
+    return [u'', u'== Evidence of the other findings =='] + out if out else []
+
+
 def paragraph(cls, text):
     return [(u'  %-4s ' % cls if i == 0 else u'       ') + l for i, l in enumerate(wrap(text, 93))]
 
@@ -25614,6 +25937,10 @@ def first_clause(text, limit=60, cuts=CLAUSE_CUTS):
     return t
 
 
+def whole_why(text):
+    return short_uuids(short_hosts(_text(text))).strip().rstrip(u'.')
+
+
 def head_rest(text, limit=48):
     full = _text(text).strip()
     cut = clause_cut(full, LABEL_CUTS)
@@ -25808,6 +26135,10 @@ def report_rows(model, final, plan):
         else:
             item = u'%d %s' % (len(g['entries']), CLASS_PLURAL.get(g['cls']) or CLASS_TITLES.get(g['cls'], g['cls']))
             why = g['why']
+        if 'roll' not in g and g['act'] == u'unknown':
+            whole = set(whole_why(e['reason']) for e in g['entries'])
+            if len(whole) == 1:
+                why = whole.pop()
         rows.append({'n': u'-', 'act': g['act'], 'host': g['host'], 'item': item, 'why': why})
     return rows
 
@@ -33206,13 +33537,7 @@ def run_locked(opts, lockfd, busy=False):
     if mark:
         error(mark)
     title = findings_title(opts, u'Findings')
-    long_text = findings_lines(final, plan, title) + plan_lines(ctx, audits[-1], plan, ha)
-    long_text += [u'', u'== Evidence of the changes ==']
-    planned = set(id(it) for it in plan)
-    for e in final:
-        if id(e.get('item')) in planned:
-            long_text.append(u'  %d. %s' % (e['item']['seq'], bare_title(e)))
-            long_text.extend(u'       %s' % line for line in e['evidence'])
+    long_text = check_details_lines(ctx, audits[-1], final, plan, ha, title)
     details = None
     try:
         details = write_details(save_check(audits, final, plan), long_text)
@@ -33707,11 +34032,12 @@ def finish(ctx, eng):
         eng.fail('the GC of SR %s was not started again after its activating key(s) were removed, because the run '
                  'stopped first: run xe sr-scan uuid=%s once nothing else runs on the SR' % (sr, sr))
     if last is not None:
-        long_text += findings_lines(final, [], findings_title(ctx.opts, u'Final audit'), after=True)
+        closing = findings_lines(final, [], findings_title(ctx.opts, u'Final audit'), after=True) + \
+            other_evidence_lines(final, set())
+        long_text += closing
         print_closing(ctx, shown.model, final, set(item_key(i) for i in eng.plan))
         try:
-            write_details(save_check([b1] if last is b1 else [b1, last], final, []),
-                          findings_lines(final, [], findings_title(ctx.opts, u'Final audit'), after=True))
+            write_details(save_check([b1] if last is b1 else [b1, last], final, []), closing)
         except Exception as exc:
             warn('the details of the final audit could not be saved: %s' % _text(exc))
     try:
