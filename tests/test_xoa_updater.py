@@ -158,6 +158,18 @@ def test_a_failed_status_call_is_not_updates_available(monkeypatch):
     assert "Updates available" not in lines["XOA Status"].text
 
 
+def test_status_exit_2_is_an_answer_not_unknown(monkeypatch):
+    """xoa-updater exits 2 with its normal report: that is read, not called Unknown."""
+    lines = section(monkeypatch, healthy({("xoa-updater",): (2, STATUS, "")}))
+    assert lines["XOA Status"].status != result.UNKNOWN
+    assert "Up to date" in lines["XOA Status"].text
+    assert "stable" in lines["XOA Channel"].text
+
+    lines = section(monkeypatch, healthy({
+        ("xoa-updater",): (2, "stable channel selected\nxen-orchestra 6.9.3 available\n", "")}))
+    assert "Updates available" in lines["XOA Status"].text
+
+
 def test_a_failed_manifest_call_says_why(monkeypatch):
     lines = section(monkeypatch, healthy({
         ("xoa-updater", "raw-api-call", "getLocalManifest"): (1, "Error: nope\n", "")}))

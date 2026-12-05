@@ -26,6 +26,11 @@ import xoredis
 from result import FLAG, INFO, OK, Fact, Line, flag, guard, ok, unknown
 
 
+# exit statuses of a bare `xoa-updater` that are an answer: 0, and 2, which it also
+# returns while printing its normal channel/status report
+UPDATER_STATUS_OK_RCS = (0, 2)
+
+
 def _updater(*args):
     rc, out, err = transport.run_local_cmd(["xoa-updater"] + list(args),
                                            timeout=config.LOCAL_CMD_TIMEOUT)
@@ -178,7 +183,9 @@ def collect_xoa():
     # every call's own result is kept: one that failed is that line's Unknown with the
     # reason, never error text read as an answer (a failed getXoaPlan used to print a green
     # plan made of its first word, and a failed isRegistered an 'Unregistered' finding)
-    data["status_error"] = "" if rc == 0 else _call_failure("xoa-updater", rc, out)
+    # exit 2 is the updater answering too, not failing: what it printed is the status
+    data["status_error"] = ("" if rc in UPDATER_STATUS_OK_RCS
+                            else _call_failure("xoa-updater", rc, out))
 
     channel = ""
     for line in out.splitlines():
