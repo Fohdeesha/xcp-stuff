@@ -9842,6 +9842,25 @@ def _updater(*args):
     return rc, colors.strip_ansi(out)
 
 
+_CHANNEL_SWITCH = re.compile(r"Switching from (\S+) channel to (\S+) channel")
+
+
+def updater_channel(out):
+    """(channel, the one it is switching from or '') out of a bare xoa-updater's output.
+
+    Settled, it prints 'stable channel selected'. The run that follows a channel change
+    prints this instead, and no 'selected' line at all (measured, stable -> latest):
+        Switching from stable channel to latest channel.
+    which used to read as 'XOA Channel: (Unknown)' with the channel right there."""
+    for line in out.splitlines():
+        m = _CHANNEL_SWITCH.search(line)
+        if m:
+            return m.group(2), m.group(1)
+        if "channel selected" in line:
+            return (line.split()[0] if line.split() else ""), ""
+    return "", ""
+
+
 def _first_token(text):
     for line in text.splitlines():
         line = line.strip()
@@ -9992,12 +10011,7 @@ def collect_xoa():
     data["status_error"] = ("" if rc in UPDATER_STATUS_OK_RCS
                             else _call_failure("xoa-updater", rc, out))
 
-    channel = ""
-    for line in out.splitlines():
-        if "channel selected" in line:
-            channel = line.split()[0] if line.split() else ""
-            break
-    data["channel"] = channel
+    data["channel"], data["channel_from"] = updater_channel(out)
     data["up_to_date"] = "All up to date" in out
 
     rc, reg = _updater("raw-api-call", "isRegistered")
@@ -10236,6 +10250,8 @@ def lines():
                                                "be read)"))
 
         channel = data.get("channel")
+        if channel and data.get("channel_from"):
+            channel = "%s (switching from %s)" % (channel, data["channel_from"])
         out.append(ok("XOA Channel", channel) if channel else unknown("XOA Channel", "(Unknown)"))
 
         version = data.get("version")
@@ -12238,7 +12254,7 @@ xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'P
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
 checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
 xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
-xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins'])
+xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])
 runcmd = _module('runcmd', ['TRANSPORT_FAILED', '_run_one', 'execute'])
 

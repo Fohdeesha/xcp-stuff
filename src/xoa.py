@@ -37,6 +37,25 @@ def _updater(*args):
     return rc, colors.strip_ansi(out)
 
 
+_CHANNEL_SWITCH = re.compile(r"Switching from (\S+) channel to (\S+) channel")
+
+
+def updater_channel(out):
+    """(channel, the one it is switching from or '') out of a bare xoa-updater's output.
+
+    Settled, it prints 'stable channel selected'. The run that follows a channel change
+    prints this instead, and no 'selected' line at all (measured, stable -> latest):
+        Switching from stable channel to latest channel.
+    which used to read as 'XOA Channel: (Unknown)' with the channel right there."""
+    for line in out.splitlines():
+        m = _CHANNEL_SWITCH.search(line)
+        if m:
+            return m.group(2), m.group(1)
+        if "channel selected" in line:
+            return (line.split()[0] if line.split() else ""), ""
+    return "", ""
+
+
 def _first_token(text):
     for line in text.splitlines():
         line = line.strip()
@@ -187,12 +206,7 @@ def collect_xoa():
     data["status_error"] = ("" if rc in UPDATER_STATUS_OK_RCS
                             else _call_failure("xoa-updater", rc, out))
 
-    channel = ""
-    for line in out.splitlines():
-        if "channel selected" in line:
-            channel = line.split()[0] if line.split() else ""
-            break
-    data["channel"] = channel
+    data["channel"], data["channel_from"] = updater_channel(out)
     data["up_to_date"] = "All up to date" in out
 
     rc, reg = _updater("raw-api-call", "isRegistered")
@@ -431,6 +445,8 @@ def lines():
                                                "be read)"))
 
         channel = data.get("channel")
+        if channel and data.get("channel_from"):
+            channel = "%s (switching from %s)" % (channel, data["channel_from"])
         out.append(ok("XOA Channel", channel) if channel else unknown("XOA Channel", "(Unknown)"))
 
         version = data.get("version")
