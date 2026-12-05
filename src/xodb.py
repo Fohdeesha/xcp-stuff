@@ -184,6 +184,9 @@ _ALL_SERVERS = None     # the one `xo-server-db ls server` scan; None until it i
 _READ_ERROR = ""        # why that scan failed, when it did; "" while it has not
 _RESOLVED = {}          # db host name -> frozenset of its addresses, looked up once a run
 _COLLECTIONS = {}       # namespace -> (records, why not), for the collections read on demand
+# the XOA section's worker reads these too (XO Proxies: the proxy records, and the server
+# records for XO's logins), possibly while the main thread does: one read each, not two
+_CACHE_LOCK = threading.RLock()
 
 
 def _describe_failure(rc, err):
@@ -288,11 +291,14 @@ def all_servers():
     endpoint and the plaintext can both be established, the same records come back in
     0.03s, and this drops from the biggest item in a run to nothing at all.
 
-    Read from the main thread only, before any host is contacted; nothing else in a run
-    touches it, so the cache needs no lock.
+    Read from the main thread before any host is contacted. The XOA section's worker
+    reads it too (XO Proxies logs into a proxy VM's pool with XO's credentials), so the
+    cache is locked: whichever thread comes second waits for the one scan.
     """
     global _ALL_SERVERS, _READ_ERROR
-    if _ALL_SERVERS is None:
+    with _CACHE_LOCK:
+        if _ALL_SERVERS is not None:
+            return _ALL_SERVERS
         # a db that could not be read is cached as empty, with the reason kept beside it:
         # asking again would cost another 3.3s to fail again, and every lookup answers
         # 'nothing' either way - but the messages built on that answer must not. Run as a
@@ -534,26 +540,27 @@ def collection(namespace):
     and on an appliance whose credential db is encrypted each one costs another 3.3s of
     xo-server-db. Redis directly when that can be trusted, as for the servers.
     """
-    if namespace not in _COLLECTIONS:
-        records, why = None, ""
-        cli_path = transport.which("xo-server-db")
-        if cli_path:
-            try:
-                records = xoredis.read_records(cli_path, namespace)
-            except xoredis.RedisError as exc:
-                transport.debug("xo-db %s: redis declined (%s); asking xo-server-db"
-                                % (namespace, exc))
-        if records is None:
-            out, why = _ls([namespace])
-            if out is not None and _INSPECT_CUT.search(out):
-                # a job's vms/settings longer than 10000 characters (a hand-picked job of
-                # a few hundred VMs) arrives cut short: never parse half a value
-                records, why = [], ("xo-server-db printed some %s values cut short, so "
-                                    "they could not be read whole" % namespace)
-            else:
-                records = scan_records(out) if out is not None else []
-        _COLLECTIONS[namespace] = (records, why)
-    return _COLLECTIONS[namespace]
+    with _CACHE_LOCK:
+        if namespace not in _COLLECTIONS:
+            records, why = None, ""
+            cli_path = transport.which("xo-server-db")
+            if cli_path:
+                try:
+                    records = xoredis.read_records(cli_path, namespace)
+                except xoredis.RedisError as exc:
+                    transport.debug("xo-db %s: redis declined (%s); asking xo-server-db"
+                                    % (namespace, exc))
+            if records is None:
+                out, why = _ls([namespace])
+                if out is not None and _INSPECT_CUT.search(out):
+                    # a job's vms/settings longer than 10000 characters (a hand-picked
+                    # job of a few hundred VMs) arrives cut short: never parse half a value
+                    records, why = [], ("xo-server-db printed some %s values cut short, so "
+                                        "they could not be read whole" % namespace)
+                else:
+                    records = scan_records(out) if out is not None else []
+            _COLLECTIONS[namespace] = (records, why)
+        return _COLLECTIONS[namespace]
 
 
 def backup_routes(server, pool_uuid, vm_uuids, sr_uuids):

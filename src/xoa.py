@@ -21,8 +21,9 @@ import colors
 import config
 import parsers
 import transport
+import xoproxy
 import xoredis
-from result import FLAG, INFO, OK, Fact, Line, flag, ok, unknown
+from result import FLAG, INFO, OK, Fact, Line, flag, guard, ok, unknown
 
 
 def _updater(*args):
@@ -468,6 +469,8 @@ def lines():
                 "XOA Check Issues", data["check_output"]))
 
     out.append(_plugins_line(data))
+    # asks each proxy's own updater, so it does not depend on this appliance's being up
+    out.append(guard(xoproxy.KEY, xoproxy.line))
 
     osv = _os_version()
     out.append(ok("OS Version", osv) if osv else unknown("OS Version", "Unknown"))
