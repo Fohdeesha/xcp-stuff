@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Every threshold, list and toggle, in one place. Same names and values as health.sh."""
 
-SCRIPT_VERSION = "3.29"
+SCRIPT_VERSION = "3.30"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -13,6 +13,13 @@ XO_REDIS_TIMEOUT = 2             # reading xo's server records straight from red
 XO_DNS_TIMEOUT = 5               # resolving xo-db host names to match an address against a
                                  # pool stored by name: all at once, this long for the lot
 XOA_CHECK_TIMEOUT = 60           # 'xoa check' does real network probes, so it gets longer
+XO_PROXY_TIMEOUT = 15            # one appliance.updater.getState call to one XO Proxy
+XO_PROXY_XAPI_TIMEOUT = 10       # per XAPI call, finding an address-less proxy's VM IP
+# appliance.updater.getState states xo-web shows as 'up to date' (xo-app/proxies); every
+# other state is a finding - '*-upgrade-needed' (measured: '-upgrade-needed') and any
+# state not in this list, which is shown with the updater's own message
+XO_PROXY_UP_TO_DATE_STATES = ("xoa-up-to-date", "xoa-upgraded", "updater-upgraded",
+                              "installer-upgraded")
 RUN_CMD_TIMEOUT = 120            # -c: max seconds one arbitrary command may take on a host.
                                  # Separate from REMOTE_CMD_TIMEOUT because the two answer
                                  # different questions - that one bounds a whole collector

@@ -49,6 +49,7 @@ MODULES = [
     "xoredis",
     "xodb",
     "checks",
+    "xoproxy",
     "xoa",
     "report",
     "runcmd",

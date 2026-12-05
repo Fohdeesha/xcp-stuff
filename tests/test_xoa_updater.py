@@ -17,6 +17,7 @@ import parsers
 import result
 import transport
 import xoa
+import xoproxy
 
 
 MANIFEST = """{
@@ -67,6 +68,7 @@ def section(monkeypatch, table):
     monkeypatch.setattr(xoa, "_os_version", lambda: "Debian 12")
     monkeypatch.setattr(xoa, "_meminfo", lambda: None)
     monkeypatch.setattr(xoa, "_dmesg", lambda: None)
+    monkeypatch.setattr(xoproxy, "line", lambda: result.ok(xoproxy.KEY, "None registered"))
     return {ln.key: ln for ln in xoa.lines()}
 
 
@@ -156,6 +158,18 @@ def test_a_failed_status_call_is_not_updates_available(monkeypatch):
         ("xoa-updater",): (1, "Error: something broke\n", "")}))
     assert lines["XOA Status"].status == result.UNKNOWN
     assert "Updates available" not in lines["XOA Status"].text
+
+
+def test_status_exit_2_is_an_answer_not_unknown(monkeypatch):
+    """xoa-updater exits 2 with its normal report: that is read, not called Unknown."""
+    lines = section(monkeypatch, healthy({("xoa-updater",): (2, STATUS, "")}))
+    assert lines["XOA Status"].status != result.UNKNOWN
+    assert "Up to date" in lines["XOA Status"].text
+    assert "stable" in lines["XOA Channel"].text
+
+    lines = section(monkeypatch, healthy({
+        ("xoa-updater",): (2, "stable channel selected\nxen-orchestra 6.9.3 available\n", "")}))
+    assert "Updates available" in lines["XOA Status"].text
 
 
 def test_a_failed_manifest_call_says_why(monkeypatch):
@@ -324,3 +338,30 @@ def test_os_version_comes_from_os_release_without_lsb_release(monkeypatch, tmp_p
     monkeypatch.setattr(transport, "run_local_cmd",
                         lambda *a, **kw: pytest.fail("lsb_release should not be needed"))
     assert xoa._os_version() == "Debian GNU/Linux 12 (bookworm)"
+
+
+# measured: the first bare run after switching stable -> latest in the XOA's settings. No
+# 'channel selected' line anywhere, and exit status not recorded
+SWITCHING = u"""Switching from stable channel to latest channel.
+New versions available:
+  xen-orchestra-web 0.66.2 (0.65.1 installed)
+  xen-orchestra 6.11.0 (6.10.2 installed)
+  xo-server 5.214.2 (5.213.5 installed)
+  xo-web-premium 5.209.0 (5.208.1 installed)
+
+\u2139 xoa-updater may be run again to upgrade packages
+"""
+
+
+def test_updater_channel_reads_both_forms():
+    assert xoa.updater_channel(STATUS) == ("stable", "")
+    assert xoa.updater_channel(SWITCHING) == ("latest", "stable")
+    assert xoa.updater_channel("All up to date\n") == ("", "")
+
+
+@pytest.mark.parametrize("rc", [0, 2])
+def test_a_channel_switch_names_the_new_channel(monkeypatch, rc):
+    lines = section(monkeypatch, healthy({("xoa-updater",): (rc, SWITCHING, "")}))
+    assert lines["XOA Channel"].status == result.OK
+    assert "latest (switching from stable)" in lines["XOA Channel"].text
+    assert lines["XOA Status"].status == result.FLAG    # it does have updates waiting

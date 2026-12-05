@@ -37,6 +37,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -45,13 +46,14 @@ import time
 import traceback
 import types
 import unicodedata
+import xmlrpc.client
 
 
 
 # ======================================================================================
 # --- config ----------------------------------------------------------------------------
 
-SCRIPT_VERSION = "3.29"
+SCRIPT_VERSION = "3.30"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -63,6 +65,13 @@ XO_REDIS_TIMEOUT = 2             # reading xo's server records straight from red
 XO_DNS_TIMEOUT = 5               # resolving xo-db host names to match an address against a
                                  # pool stored by name: all at once, this long for the lot
 XOA_CHECK_TIMEOUT = 60           # 'xoa check' does real network probes, so it gets longer
+XO_PROXY_TIMEOUT = 15            # one appliance.updater.getState call to one XO Proxy
+XO_PROXY_XAPI_TIMEOUT = 10       # per XAPI call, finding an address-less proxy's VM IP
+# appliance.updater.getState states xo-web shows as 'up to date' (xo-app/proxies); every
+# other state is a finding - '*-upgrade-needed' (measured: '-upgrade-needed') and any
+# state not in this list, which is shown with the updater's own message
+XO_PROXY_UP_TO_DATE_STATES = ("xoa-up-to-date", "xoa-upgraded", "updater-upgraded",
+                              "installer-upgraded")
 RUN_CMD_TIMEOUT = 120            # -c: max seconds one arbitrary command may take on a host.
                                  # Separate from REMOTE_CMD_TIMEOUT because the two answer
                                  # different questions - that one bounds a whole collector
@@ -6602,6 +6611,9 @@ _ALL_SERVERS = None     # the one `xo-server-db ls server` scan; None until it i
 _READ_ERROR = ""        # why that scan failed, when it did; "" while it has not
 _RESOLVED = {}          # db host name -> frozenset of its addresses, looked up once a run
 _COLLECTIONS = {}       # namespace -> (records, why not), for the collections read on demand
+# the XOA section's worker reads these too (XO Proxies: the proxy records, and the server
+# records for XO's logins), possibly while the main thread does: one read each, not two
+_CACHE_LOCK = threading.RLock()
 
 
 def _describe_failure(rc, err):
@@ -6706,11 +6718,14 @@ def all_servers():
     endpoint and the plaintext can both be established, the same records come back in
     0.03s, and this drops from the biggest item in a run to nothing at all.
 
-    Read from the main thread only, before any host is contacted; nothing else in a run
-    touches it, so the cache needs no lock.
+    Read from the main thread before any host is contacted. The XOA section's worker
+    reads it too (XO Proxies logs into a proxy VM's pool with XO's credentials), so the
+    cache is locked: whichever thread comes second waits for the one scan.
     """
     global _ALL_SERVERS, _READ_ERROR
-    if _ALL_SERVERS is None:
+    with _CACHE_LOCK:
+        if _ALL_SERVERS is not None:
+            return _ALL_SERVERS
         # a db that could not be read is cached as empty, with the reason kept beside it:
         # asking again would cost another 3.3s to fail again, and every lookup answers
         # 'nothing' either way - but the messages built on that answer must not. Run as a
@@ -6952,26 +6967,27 @@ def collection(namespace):
     and on an appliance whose credential db is encrypted each one costs another 3.3s of
     xo-server-db. Redis directly when that can be trusted, as for the servers.
     """
-    if namespace not in _COLLECTIONS:
-        records, why = None, ""
-        cli_path = transport.which("xo-server-db")
-        if cli_path:
-            try:
-                records = xoredis.read_records(cli_path, namespace)
-            except xoredis.RedisError as exc:
-                transport.debug("xo-db %s: redis declined (%s); asking xo-server-db"
-                                % (namespace, exc))
-        if records is None:
-            out, why = _ls([namespace])
-            if out is not None and _INSPECT_CUT.search(out):
-                # a job's vms/settings longer than 10000 characters (a hand-picked job of
-                # a few hundred VMs) arrives cut short: never parse half a value
-                records, why = [], ("xo-server-db printed some %s values cut short, so "
-                                    "they could not be read whole" % namespace)
-            else:
-                records = scan_records(out) if out is not None else []
-        _COLLECTIONS[namespace] = (records, why)
-    return _COLLECTIONS[namespace]
+    with _CACHE_LOCK:
+        if namespace not in _COLLECTIONS:
+            records, why = None, ""
+            cli_path = transport.which("xo-server-db")
+            if cli_path:
+                try:
+                    records = xoredis.read_records(cli_path, namespace)
+                except xoredis.RedisError as exc:
+                    transport.debug("xo-db %s: redis declined (%s); asking xo-server-db"
+                                    % (namespace, exc))
+            if records is None:
+                out, why = _ls([namespace])
+                if out is not None and _INSPECT_CUT.search(out):
+                    # a job's vms/settings longer than 10000 characters (a hand-picked
+                    # job of a few hundred VMs) arrives cut short: never parse half a value
+                    records, why = [], ("xo-server-db printed some %s values cut short, so "
+                                        "they could not be read whole" % namespace)
+                else:
+                    records = scan_records(out) if out is not None else []
+            _COLLECTIONS[namespace] = (records, why)
+        return _COLLECTIONS[namespace]
 
 
 def backup_routes(server, pool_uuid, vm_uuids, sr_uuids):
@@ -9456,12 +9472,393 @@ def _mount_detail(rows):
 
 
 # ======================================================================================
+# --- xoproxy ---------------------------------------------------------------------------
+
+KEY = "XO Proxies"
+
+_HTTP_MARK = "<<<HEALTH-HTTP-CODE>>>"
+
+
+# --------------------------------------------------------------------------------------
+# what the proxy's updater answered
+# --------------------------------------------------------------------------------------
+
+def updater_verdict(answer):
+    """(status, text) for one appliance.updater.getState result, judged as xo-web judges
+    it (xo-app/proxies): four states are up to date, any state ending '-upgrade-needed'
+    has upgrades waiting - the measured one is exactly '-upgrade-needed', prefix empty -
+    and anything else is shown with the updater's own message. Never green off a state
+    that is not one of the four."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("state"), str):
+        return UNKNOWN, "Unknown (its updater's answer has no state)"
+    state = answer["state"]
+    message = answer.get("message") if isinstance(answer.get("message"), str) else ""
+    if state in config.XO_PROXY_UP_TO_DATE_STATES:
+        return OK, "up to date"
+    if state.endswith("-upgrade-needed"):
+        return FLAG, "upgrade available" + (" (%s)" % message if message else "")
+    return FLAG, "updater state '%s'%s" % (state, (": " + message) if message else "")
+
+
+def proxy_version(answer):
+    """The xen-orchestra-proxy version the updater lists as installed, or ''."""
+    packages = answer.get("packages") if isinstance(answer, dict) else None
+    version = packages.get("xen-orchestra-proxy") if isinstance(packages, dict) else None
+    return version if isinstance(version, str) else ""
+
+
+# --------------------------------------------------------------------------------------
+# where the proxy is
+# --------------------------------------------------------------------------------------
+
+_IPV4_KEY = re.compile(r"^\d+/ip(?:v4/\d+)?$")
+_IPV6_KEY = re.compile(r"^\d+/ipv6/\d+$")
+
+
+def vm_ip_from_networks(networks):
+    """The address XO calls a proxy VM on, out of its guest metrics' `networks`.
+
+    xo-server's _extractIpFromVmNetworks.mjs, step for step: keys in plain string order
+    (so '10/ip' before '2/ip', as there), the first IPv4 key wins outright, else the first
+    IPv6 one. No filtering of its own - a link-local address is what XO would use too."""
+    if not isinstance(networks, dict):
+        return ""
+    first_v6 = ""
+    for key in sorted(networks):
+        value = networks[key]
+        if _IPV4_KEY.match(key):
+            return value if isinstance(value, str) else ""
+        if not first_v6 and _IPV6_KEY.match(key) and isinstance(value, str):
+            first_v6 = value
+    return first_v6
+
+
+def url_host(address, from_vm):
+    """The host part of the proxy URL. A stored address goes in as XO puts it (url.host =
+    address, so 'name:port' works); an IP read off the VM gets brackets if it is IPv6."""
+    if from_vm and ":" in address:
+        return "[%s]" % address
+    return address
+
+
+class XapiError(Exception):
+    """A pool whose XAPI could not be asked. Its message says why, credentials-free."""
+
+
+class _Transport(xmlrpc.client.SafeTransport):
+    """xmlrpc over https with a timeout and no certificate check, the way XO reaches a
+    pool it was told to allow unauthorized - and these are XO's own pools and logins."""
+
+    def __init__(self, timeout, secure):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        xmlrpc.client.SafeTransport.__init__(self, context=context)
+        self._timeout = timeout
+        self._secure = secure
+
+    def make_connection(self, host):
+        if self._secure:
+            conn = xmlrpc.client.SafeTransport.make_connection(self, host)
+        else:
+            conn = xmlrpc.client.Transport.make_connection(self, host)
+        conn.timeout = self._timeout
+        return conn
+
+
+def _value(answer):
+    if isinstance(answer, dict) and answer.get("Status") == "Success":
+        return answer.get("Value")
+    desc = answer.get("ErrorDescription") if isinstance(answer, dict) else None
+    raise _Failure(desc if isinstance(desc, list) else [str(answer)[:120]])
+
+
+class _Failure(Exception):
+    def __init__(self, desc):
+        Exception.__init__(self, " ".join(str(d) for d in desc[:3]))
+        self.code = str(desc[0]) if desc else ""
+        self.desc = desc
+
+
+def _endpoint(record, address=None):
+    """(url, secure) for a server record, or for the master a slave pointed at."""
+    text = (record.get("host") or "").strip()
+    host, port = parsers.xo_server_address(text)
+    if address:
+        host = address
+    secure = not text.lower().startswith("http://")
+    shown = "[%s]" % host if ":" in host else host
+    return "%s://%s%s/" % ("https" if secure else "http", shown,
+                           ":%d" % port if port else ""), secure
+
+
+def _xapi_lookup(record, vm_uuids, timeout=None):
+    """{vm uuid: {"power_state", "networks"}} for the VMs this pool has.
+
+    One login, read-only calls, logout. A host that is no longer master answers
+    HOST_IS_SLAVE with the master's address, which is followed once."""
+    if timeout is None:
+        timeout = config.XO_PROXY_XAPI_TIMEOUT
+    user = xodb.record_user(record)
+    password = xodb.record_password(record)[0]
+    if not user or not password:
+        raise XapiError("XO's record has no %s" % ("user" if not user else "password"))
+    master = None
+    for _attempt in range(2):
+        url, secure = _endpoint(record, master)
+        server = xmlrpc.client.ServerProxy(url, transport=_Transport(timeout, secure),
+                                           allow_none=True)
+        try:
+            try:
+                session = _value(server.session.login_with_password(
+                    user, password, "1.0", "health.py"))
+            except _Failure as exc:
+                if exc.code == "HOST_IS_SLAVE" and len(exc.desc) > 1 and master is None:
+                    master = str(exc.desc[1])
+                    continue
+                if exc.code == "SESSION_AUTHENTICATION_FAILED":
+                    raise XapiError("XAPI refused XO's login for it")
+                raise XapiError("XAPI login failed: %s" % exc)
+            try:
+                return _read_vms(server, session, vm_uuids)
+            finally:
+                try:
+                    server.session.logout(session)
+                except (OSError, xmlrpc.client.Error, ValueError):
+                    pass
+        except _Failure as exc:
+            raise XapiError("XAPI answered %s" % exc)
+        except (OSError, xmlrpc.client.Error, ValueError) as exc:
+            raise XapiError(_short(exc))
+    raise XapiError("its host and the master it named both answered HOST_IS_SLAVE")
+
+
+def _read_vms(server, session, vm_uuids):
+    found = {}
+    for uuid in vm_uuids:
+        try:
+            ref = _value(server.VM.get_by_uuid(session, uuid))
+        except _Failure as exc:
+            if exc.code == "UUID_INVALID":
+                continue             # not this pool's VM
+            raise
+        state = _value(server.VM.get_power_state(session, ref))
+        metrics = _value(server.VM.get_guest_metrics(session, ref))
+        networks = None
+        if metrics and metrics != "OpaqueRef:NULL":
+            try:
+                networks = _value(server.VM_guest_metrics.get_networks(session, metrics))
+            except _Failure as exc:
+                if exc.code != "HANDLE_INVALID":   # gone between the two calls
+                    raise
+        found[uuid] = {"power_state": state, "networks": networks}
+    return found
+
+
+def _short(exc):
+    text = str(exc) or exc.__class__.__name__
+    return text.splitlines()[0][:160] if text else exc.__class__.__name__
+
+
+def find_vms(vm_uuids):
+    """({vm uuid: {"power_state", "networks", "pool"}}, [pools that could not be read]).
+
+    Every enabled pool in XO's db is asked until each VM is found: XO itself can only
+    reach a proxy VM in a pool it is connected to (getXapi(vmUuid))."""
+    found, errors = {}, []
+    if not vm_uuids:
+        return found, errors
+    for row in xodb.enabled_servers():
+        pending = [u for u in vm_uuids if u not in found]
+        if not pending:
+            break
+        try:
+            for uuid, vm in _xapi_lookup(row.record, pending).items():
+                vm["pool"] = row.name
+                found[uuid] = vm
+        except XapiError as exc:
+            errors.append("%s: %s" % (row.name, exc))
+    return found, errors
+
+
+# --------------------------------------------------------------------------------------
+# asking the proxy
+# --------------------------------------------------------------------------------------
+
+def _curl_quoted(text):
+    return '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def call_proxy(host, token, method, timeout=None):
+    """(result, error, rotated) for one JSON-RPC call.
+
+    curl reads its whole request from stdin (-K -), so the token is never in an argv a
+    `ps` could show. `rotated` is True when the proxy sent a new authenticationToken
+    back, which XO would have saved and this does not."""
+    if timeout is None:
+        timeout = config.XO_PROXY_TIMEOUT
+    body = json.dumps({"jsonrpc": "2.0", "id": 0, "method": method})
+    request = "\n".join([
+        "url = " + _curl_quoted("https://%s/api/v1" % host),
+        "header = " + _curl_quoted("Content-Type: application/json"),
+        "header = " + _curl_quoted("Cookie: authenticationToken=" + token),
+        "data = " + _curl_quoted(body),
+    ]) + "\n"
+    rc, out, err = transport.run_local_cmd(
+        ["curl", "-sS", "-k", "-X", "POST", "--connect-timeout", "5",
+         "--max-time", str(timeout), "-D", "-", "-w", "\n" + _HTTP_MARK + "%{http_code}",
+         "-K", "-"],
+        timeout=timeout + 5, stdin_text=request)
+    if rc == 127:
+        return None, "curl not found", False
+    if rc in (28, 124):
+        return None, "no answer within %ds" % timeout, False
+    if rc != 0:
+        first = next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
+        first = re.sub(r"^curl: (\(\d+\) )?", "", first)[:160]
+        return None, (first or "curl exited %d" % rc), False
+    text, _sep, code = out.rpartition("\n" + _HTTP_MARK)
+    head, _sep, payload = text.replace("\r\n", "\n").partition("\n\n")
+    rotated = bool(re.search(r"^set-cookie:\s*authenticationToken=", head, re.I | re.M))
+    code = code.strip()
+    if code == "401":
+        return None, "it refused the token in XO's record (HTTP 401)", rotated
+    if code != "200":
+        return None, "it answered HTTP %s" % (code or "nothing"), rotated
+    try:
+        reply = json.loads(payload)
+    except ValueError:
+        return None, "its answer is not JSON", rotated
+    if not isinstance(reply, dict):
+        return None, "its answer is not a JSON-RPC reply", rotated
+    if "error" in reply:
+        error = reply["error"]
+        message = error.get("message") if isinstance(error, dict) else str(error)
+        return None, "%s failed: %s" % (method, str(message)[:160]), rotated
+    return reply.get("result"), "", rotated
+
+
+# --------------------------------------------------------------------------------------
+# the line
+# --------------------------------------------------------------------------------------
+
+def check_proxies(records):
+    """One dict per proxy record: name, where, version, status, text."""
+    rows = []
+    vm_only = [r.get("vmUuid") for r in records
+               if not r.get("address") and isinstance(r.get("vmUuid"), str)]
+    vms, vm_errors = find_vms(vm_only) if vm_only else ({}, [])
+    for rec in records:
+        row = {"name": rec.get("name") or rec.get("id") or "(unnamed)",
+               "where": "", "version": "", "status": UNKNOWN, "text": ""}
+        rows.append(row)
+        token = rec.get("authenticationToken")
+        address = rec.get("address") if isinstance(rec.get("address"), str) else ""
+        host = url_host(address, False) if address else ""
+        if address:
+            row["where"] = address
+        else:
+            uuid = rec.get("vmUuid")
+            if not isinstance(uuid, str) or not uuid:
+                row["text"] = "Unknown (XO's record has neither an address nor a VM)"
+                continue
+            vm = vms.get(uuid)
+            if vm is None:
+                if vm_errors:
+                    row["text"] = ("Unknown (VM %s not found in the pools that could be "
+                                   "read; could not read %s)" % (uuid, "; ".join(vm_errors)))
+                else:
+                    row["status"] = FLAG
+                    row["text"] = ("its VM %s is in none of the pools XO connects to, so "
+                                   "XO cannot reach it" % uuid)
+                continue
+            row["where"] = "VM in %s" % vm["pool"]
+            if vm["power_state"] != "Running":
+                row["status"] = FLAG
+                row["text"] = "its VM is %s" % vm["power_state"]
+                continue
+            ip = vm_ip_from_networks(vm["networks"])
+            if not ip:
+                row["text"] = ("Unknown (its VM reports no IP address, which XO needs to "
+                               "reach it too)")
+                continue
+            row["where"] = "%s, VM in %s" % (ip, vm["pool"])
+            host = url_host(ip, True)
+        if not isinstance(token, str) or not token:
+            row["text"] = "Unknown (XO's record holds no token for it)"
+            continue
+        answer, error, rotated = call_proxy(host, token, "appliance.updater.getState")
+        if error:
+            row["text"] = "Unknown (%s)" % error
+        else:
+            row["status"], row["text"] = updater_verdict(answer)
+            row["version"] = proxy_version(answer)
+        if rotated:
+            row["status"] = FLAG
+            row["text"] += ("; it sent a new token, which only XO can save - check XO "
+                            "still reaches it")
+    return rows
+
+
+def _describe(row):
+    return "%s%s%s - %s" % (row["name"],
+                            " %s" % row["version"] if row["version"] else "",
+                            " (%s)" % row["where"] if row["where"] else "",
+                            row["text"])
+
+
+def line(read=None):
+    """The 'XO Proxies' line. `read` is xodb.collection by default."""
+    records, why = (read or xodb.collection)("proxy")
+    if why:
+        return unknown(KEY, "Unknown (could not read XO's proxy records: %s)" % why)
+    if not records:
+        return ok(KEY, "None registered")
+    rows = check_proxies(sorted(records, key=lambda r: str(r.get("name") or "")))
+    bad = [r for r in rows if r["status"] != OK]
+    if not bad:
+        if len(rows) == 1:
+            return ok(KEY, _describe(rows[0]))
+        return ok(KEY, "%d registered, all up to date" % len(rows))
+    status = FLAG if any(r["status"] == FLAG for r in bad) else UNKNOWN
+    if len(rows) == 1:
+        return Line(KEY, colors.yellow(_describe(rows[0])), status)
+    return Line(KEY, colors.yellow("%d of %d Need Attention, See Below"
+                                   % (len(bad), len(rows))), status).with_detail(
+        "XO Proxies", "\n".join(_describe(r) for r in rows))
+
+
+# ======================================================================================
 # --- xoa -------------------------------------------------------------------------------
+
+# exit statuses of a bare `xoa-updater` that are an answer: 0, and 2, which it also
+# returns while printing its normal channel/status report
+UPDATER_STATUS_OK_RCS = (0, 2)
+
 
 def _updater(*args):
     rc, out, err = transport.run_local_cmd(["xoa-updater"] + list(args),
                                            timeout=config.LOCAL_CMD_TIMEOUT)
     return rc, colors.strip_ansi(out)
+
+
+_CHANNEL_SWITCH = re.compile(r"Switching from (\S+) channel to (\S+) channel")
+
+
+def updater_channel(out):
+    """(channel, the one it is switching from or '') out of a bare xoa-updater's output.
+
+    Settled, it prints 'stable channel selected'. The run that follows a channel change
+    prints this instead, and no 'selected' line at all (measured, stable -> latest):
+        Switching from stable channel to latest channel.
+    which used to read as 'XOA Channel: (Unknown)' with the channel right there."""
+    for line in out.splitlines():
+        m = _CHANNEL_SWITCH.search(line)
+        if m:
+            return m.group(2), m.group(1)
+        if "channel selected" in line:
+            return (line.split()[0] if line.split() else ""), ""
+    return "", ""
 
 
 def _first_token(text):
@@ -9610,14 +10007,11 @@ def collect_xoa():
     # every call's own result is kept: one that failed is that line's Unknown with the
     # reason, never error text read as an answer (a failed getXoaPlan used to print a green
     # plan made of its first word, and a failed isRegistered an 'Unregistered' finding)
-    data["status_error"] = "" if rc == 0 else _call_failure("xoa-updater", rc, out)
+    # exit 2 is the updater answering too, not failing: what it printed is the status
+    data["status_error"] = ("" if rc in UPDATER_STATUS_OK_RCS
+                            else _call_failure("xoa-updater", rc, out))
 
-    channel = ""
-    for line in out.splitlines():
-        if "channel selected" in line:
-            channel = line.split()[0] if line.split() else ""
-            break
-    data["channel"] = channel
+    data["channel"], data["channel_from"] = updater_channel(out)
     data["up_to_date"] = "All up to date" in out
 
     rc, reg = _updater("raw-api-call", "isRegistered")
@@ -9856,6 +10250,8 @@ def lines():
                                                "be read)"))
 
         channel = data.get("channel")
+        if channel and data.get("channel_from"):
+            channel = "%s (switching from %s)" % (channel, data["channel_from"])
         out.append(ok("XOA Channel", channel) if channel else unknown("XOA Channel", "(Unknown)"))
 
         version = data.get("version")
@@ -9901,6 +10297,8 @@ def lines():
                 "XOA Check Issues", data["check_output"]))
 
     out.append(_plugins_line(data))
+    # asks each proxy's own updater, so it does not depend on this appliance's being up
+    out.append(guard(xoproxy.KEY, xoproxy.line))
 
     osv = _os_version()
     out.append(ok("OS Version", osv) if osv else unknown("OS Version", "Unknown"))
@@ -11845,7 +12243,7 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_REDIS_TIMEOUT'])
+config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
 parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
@@ -11853,9 +12251,10 @@ model = _module('model', ['Host', 'Pool'])
 collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
 transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_kill_tree', '_mark_incomplete', '_remote_launch', '_signal_group', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
-xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
+xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
 checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
-xoa = _module('xoa', ['_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins'])
+xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
+xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])
 runcmd = _module('runcmd', ['TRANSPORT_FAILED', '_run_one', 'execute'])
 

@@ -21,14 +21,39 @@ import colors
 import config
 import parsers
 import transport
+import xoproxy
 import xoredis
-from result import FLAG, INFO, OK, Fact, Line, flag, ok, unknown
+from result import FLAG, INFO, OK, Fact, Line, flag, guard, ok, unknown
+
+
+# exit statuses of a bare `xoa-updater` that are an answer: 0, and 2, which it also
+# returns while printing its normal channel/status report
+UPDATER_STATUS_OK_RCS = (0, 2)
 
 
 def _updater(*args):
     rc, out, err = transport.run_local_cmd(["xoa-updater"] + list(args),
                                            timeout=config.LOCAL_CMD_TIMEOUT)
     return rc, colors.strip_ansi(out)
+
+
+_CHANNEL_SWITCH = re.compile(r"Switching from (\S+) channel to (\S+) channel")
+
+
+def updater_channel(out):
+    """(channel, the one it is switching from or '') out of a bare xoa-updater's output.
+
+    Settled, it prints 'stable channel selected'. The run that follows a channel change
+    prints this instead, and no 'selected' line at all (measured, stable -> latest):
+        Switching from stable channel to latest channel.
+    which used to read as 'XOA Channel: (Unknown)' with the channel right there."""
+    for line in out.splitlines():
+        m = _CHANNEL_SWITCH.search(line)
+        if m:
+            return m.group(2), m.group(1)
+        if "channel selected" in line:
+            return (line.split()[0] if line.split() else ""), ""
+    return "", ""
 
 
 def _first_token(text):
@@ -177,14 +202,11 @@ def collect_xoa():
     # every call's own result is kept: one that failed is that line's Unknown with the
     # reason, never error text read as an answer (a failed getXoaPlan used to print a green
     # plan made of its first word, and a failed isRegistered an 'Unregistered' finding)
-    data["status_error"] = "" if rc == 0 else _call_failure("xoa-updater", rc, out)
+    # exit 2 is the updater answering too, not failing: what it printed is the status
+    data["status_error"] = ("" if rc in UPDATER_STATUS_OK_RCS
+                            else _call_failure("xoa-updater", rc, out))
 
-    channel = ""
-    for line in out.splitlines():
-        if "channel selected" in line:
-            channel = line.split()[0] if line.split() else ""
-            break
-    data["channel"] = channel
+    data["channel"], data["channel_from"] = updater_channel(out)
     data["up_to_date"] = "All up to date" in out
 
     rc, reg = _updater("raw-api-call", "isRegistered")
@@ -423,6 +445,8 @@ def lines():
                                                "be read)"))
 
         channel = data.get("channel")
+        if channel and data.get("channel_from"):
+            channel = "%s (switching from %s)" % (channel, data["channel_from"])
         out.append(ok("XOA Channel", channel) if channel else unknown("XOA Channel", "(Unknown)"))
 
         version = data.get("version")
@@ -468,6 +492,8 @@ def lines():
                 "XOA Check Issues", data["check_output"]))
 
     out.append(_plugins_line(data))
+    # asks each proxy's own updater, so it does not depend on this appliance's being up
+    out.append(guard(xoproxy.KEY, xoproxy.line))
 
     osv = _os_version()
     out.append(ok("OS Version", osv) if osv else unknown("OS Version", "Unknown"))
