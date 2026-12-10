@@ -30,7 +30,7 @@ import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.23'
+VERSION = '2.24'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -442,7 +442,7 @@ FEED_COL = 72
 _WHO_W = [8]
 _HOST_NAMES = [[]]
 _HOST_SHOW = [{}]
-HAND_CMD = re.compile(u'\\bxe [a-z]+-[a-z]|\\btap-ctl |\\bsystemctl |\\bpython3? -c ')
+HAND_CMD = re.compile(u'\\bxe [a-z]+-[a-z]|\\btap-ctl |\\bsystemctl |\\bpython3? -c |\\blinstor (--controllers=\\S+ )?resource make-available \\S+ xcp-volume-')
 CUT_OK = (u'ok', u'done', u'note', u'written', u'wait', u'waiting')
 
 
@@ -618,6 +618,8 @@ _SIGNALS = [0]
 STOP_NOTE = u'stopping at the next safe point, then putting xapi and HA back'
 _STOP_NOTE = [STOP_NOTE]
 _WAITING = [None]
+_ASKING = [False]
+_ASK_NOTE = [None]
 
 
 def _signame(signum):
@@ -634,6 +636,9 @@ def waiting(text):
 def _on_signal(signum, frame):
     _SIGNALS[0] += 1
     now = (u'; now: %s' % _WAITING[0]) if _WAITING[0] else u''
+    if _ASKING[0]:
+        _ASKING[0] = False
+        say(u'')
     if _SETTLING[0]:
         if _PENDING[0] is None:
             _PENDING[0] = signum
@@ -6801,24 +6806,86 @@ def _linstor_reports_delete(uri, node):
         lin.disconnect()
 
 
-def _linstor_delete(uri, node, res):
+LINSTOR_DELETING = frozenset(['DELETE', 'DRBD_DELETE'])
+LINSTOR_DEVICE_WAIT = 15
+
+
+def _linstor_rows(lin, res):
+    return [(_text(r.node_name), set(_text(f) for f in r.flags or []), r)
+            for r in lin.resource_list_raise(filter_by_resources=[res]).resources]
+
+
+def _linstor_available(lin, linstor, node, res):
+    try:
+        return _linstor_made(lin, linstor, node, res)
+    except Exception as exc:
+        return {'ok': False, 'why': 'linstor resource make-available %s %s did not end cleanly: %s'
+                                    % (node, res, _text(exc))}
+
+
+def _linstor_made(lin, linstor, node, res):
+    got = lin.resource_make_available(node, res, diskful=False)
+    said = [_text(x)[:200] for x in got][:6]
+    fine = bool(linstor.Linstor.all_api_responses_no_error(got))
+    if not fine:
+        errors = linstor.Linstor.filter_api_call_response_errors(got)
+        fine = len(errors) == 1 and bool(errors[0].is_error(linstor.consts.FAIL_EXISTS_RSC))
+    mine = []
+    deadline = _now() + LINSTOR_DEVICE_WAIT
+    while fine:
+        mine = [(flags, r) for n, flags, r in _linstor_rows(lin, res) if n == node]
+        vols = list(mine[0][1].volumes or []) if mine else []
+        if (mine and mine[0][0] & LINSTOR_DELETING) or (vols and vols[0].device_path) or _now() >= deadline:
+            break
+        time.sleep(1)
+    out = {'ok': False, 'said': said}
+    if not fine:
+        out['why'] = 'LINSTOR answered %s' % '; '.join(said[:3])
+    elif not mine:
+        out['why'] = 'LINSTOR answered %s, and still lists no row for it on %s' % ('; '.join(said[:3]), node)
+    elif mine[0][0] & LINSTOR_DELETING:
+        out['why'] = 'LINSTOR flags the new row %s' % ', '.join(sorted(mine[0][0]))
+    else:
+        vols = list(mine[0][1].volumes or [])
+        out['flags'] = sorted(mine[0][0])
+        out['path'] = _text(vols[0].device_path) if vols and vols[0].device_path else None
+        if out['path']:
+            out['ok'] = True
+        else:
+            out['why'] = 'LINSTOR lists it on %s again, with no device yet' % node
+    return out
+
+
+def _linstor_delete(uri, node, res, again=False):
     import linstor
     lin = linstor.Linstor(uri)
     lin.connect()
     try:
-        rows = [r for r in lin.resource_list_raise(filter_by_resources=[res]).resources if _text(r.node_name) == node]
-        if not rows:
-            return {'already': True, 'done': False, 'problems': []}
-        flags = set(_text(f) for f in rows[0].flags or [])
-        if not flags & set(['DELETE', 'DRBD_DELETE']):
-            return {'done': False, 'problems': ['LINSTOR no longer flags it as deleting (%s)' % sorted(flags)]}
-        got = lin.resource_delete(node, res)
-        ok_ = bool(linstor.Linstor.all_api_responses_no_error(got))
-        left = [r for r in lin.resource_list_raise(filter_by_resources=[res]).resources if _text(r.node_name) == node]
-        return {'done': ok_ and not left, 'said': [_text(x)[:200] for x in got][:6],
-                'problems': [] if ok_ and not left else ['LINSTOR answered %s, and the resource is %s'
-                                                         % ('; '.join(_text(x)[:200] for x in got[:3]),
-                                                            'still listed' if left else 'gone')]}
+        rows = [flags for n, flags, r in _linstor_rows(lin, res) if n == node]
+        out = {'done': False, 'problems': []}
+        if not rows or not rows[0] & LINSTOR_DELETING:
+            out['already'] = True
+            out['kept'] = sorted(rows[0]) if rows else None
+        else:
+            got = lin.resource_delete(node, res)
+            ok_ = bool(linstor.Linstor.all_api_responses_no_error(got))
+            after = _linstor_rows(lin, res)
+            left = [flags for n, flags, r in after if n == node]
+            stuck = bool(left) and bool(left[0] & LINSTOR_DELETING)
+            out['said'] = [_text(x)[:200] for x in got][:6]
+            out['kept'] = sorted(left[0]) if left and not stuck else None
+            out['done'] = ok_ and not stuck
+            if not out['done']:
+                out['problems'].append('LINSTOR answered %s, and the resource is %s' % (
+                    '; '.join(_text(x)[:200] for x in got[:3]),
+                    'still listed, still in a delete' if stuck else 'still listed' if left else 'gone'))
+            if stuck:
+                if ok_:
+                    out['siblings'] = sorted(n for n, flags, r in after if n != node and flags & LINSTOR_DELETING)
+                return out
+        if again:
+            out['again'] = _linstor_available(lin, linstor, node, res)
+        return out
     finally:
         lin.disconnect()
 
@@ -6827,7 +6894,7 @@ def agent_linstor_delete(args, source):
     node, res = args.get('node') or '', args.get('res') or ''
     if not XCP_VOLUME.match(res) or not node:
         raise Failed('bad node or LINSTOR volume name')
-    return bounded(_linstor_delete, 180, 'linstor://' + linstor_controller(), node, res)
+    return bounded(_linstor_delete, 180, 'linstor://' + linstor_controller(), node, res, args.get('again') is True)
 
 
 def agent_domain_remove(args, source):
@@ -23207,76 +23274,259 @@ def eval_orphan(a, hv, res, d, lin_sr):
               item=item if verdict == FIX else None)
 
 
-def eval_stuck_deletes(a, opts):
+def volume_disks(a, res):
+    owners, unread, loose = [], [], False
+    for sru, kv in sorted((a.linstor_kv or {}).items()):
+        if not kv.get('ok'):
+            unread.append(_text(kv.get('error') or 'not read'))
+            continue
+        val = kv['value']
+        hit = sorted(u for u, name in (val.get('names') or {}).items() if name == res)
+        owners.extend((sru, u) for u in hit)
+        loose = loose or (not hit and res in (val.get('volumes') or ()))
+    return owners, unread, loose
+
+
+def disk_use_text(m, vu):
+    ref = m.vdi_by_uuid.get(vu)
+    if ref is None:
+        return 'VDI %s' % vu
+    whos = []
+    for r, vbd in vdi_vbds(m, ref):
+        vm = m.vms.get(vbd['VM'])
+        if vm is None or not vbd.get('currently_attached'):
+            continue
+        whos.append('the control domain of %s' % m.name_host(vm.get('resident_on')) if vm.get('is_control_domain')
+                    else 'VM "%s"' % vm['name_label'])
+    return 'VDI %s%s' % (m.name_vdi(ref), (', attached to %s' % ' and '.join(uniq(whos)[:2])) if whos else '')
+
+
+def volume_users(a, hv, res):
+    m = a.model
+    users, unknowns, waits, paused = [], [], [], []
+    so = 'so whether a tapdisk on %s has this volume in its chain is not established' % hv.name
+    owners, unread, loose = volume_disks(a, res)
+    if unread or not a.linstor_kv:
+        unknowns.append('SM\'s map of volumes to disks (the LINSTOR key-value store) was not read (%s), %s'
+                        % (unread[0] if unread else 'not asked', so))
+        return users, unknowns, waits, paused
+    if not owners:
+        unknowns.append('SM\'s map of volumes to disks %s, %s'
+                        % ('holds it for a disk LINSTOR is still changing' if loose else 'names no disk for it', so))
+        return users, unknowns, waits, paused
+    family = []
+    for sru, u in owners:
+        vref = m.vdi_by_uuid.get(u)
+        if vref is None:
+            unknowns.append('SM\'s map gives this volume to VDI %s, which xapi does not list, %s' % (u, so))
+            continue
+        for f in [u] + descendants(m, vref):
+            if (sru, f) not in family:
+                family.append((sru, f))
+    if unknowns:
+        return users, unknowns, waits, paused
+    read = hv.taps is not None and hv.tapinfo is not None
+    doubts, later = [], []
+    if not read:
+        doubts.append('the tapdisks on %s were not read (%s), %s' % (hv.name, hv.why('tapdisks', 'tapinfo'), so))
+    seen = set()
+    for sru, f in family:
+        smc = m.vdis[m.vdi_by_uuid[f]]['sm_config']
+        rows, why = hv.serving('linstor', f, sru) if read else ([], None)
+        if rows is None:
+            (later if isinstance(why, Later) else doubts).append(
+                'whether a tapdisk on %s has this volume in its chain is not established: %s' % (hv.name, why))
+        for row in rows or []:
+            if (row['pid'], row['minor']) not in seen:
+                seen.add((row['pid'], row['minor']))
+                users.append({'kind': 'tap', 'vdi': f, 'pid': row['pid'], 'minor': row['minor'],
+                              'state': row.get('state')})
+        if 'host_' + hv.href in smc:
+            users.append({'kind': 'key', 'vdi': f, 'mode': smc['host_' + hv.href]})
+        if 'activating' in smc:
+            waits.append('SM is activating %s, which has this volume in its chain (sm-config activating), and where '
+                         'its tapdisk runs is not settled yet' % disk_use_text(m, f))
+        if 'paused' in smc:
+            paused.append(f)
+    for vu, parent in chain_gaps(a, hv):
+        doubts.append('the chain of %s, in use on %s, names a parent %s that xapi does not list (as after a merge of '
+                      'a running disk into its parent, until the next scan of the SR), so whether it has this volume '
+                      'in its chain is not established' % (disk_use_text(m, vu), hv.name, parent))
+    if not users:
+        unknowns.extend(doubts)
+        waits.extend(later)
+    return users, unknowns, waits, paused
+
+
+def chain_gaps(a, hv):
     m = a.model
     out = []
-    val = a.linstor_db.get('value') if a.linstor_db.get('ok') else None
-    lin = [sr['uuid'] for sr in m.srs.values() if sr['type'] == 'linstor' and sr['PBDs']]
-    if not val or not lin:
-        return out
-    for row in val['resources']:
-        flags = set(row.get('flags') or ())
-        res, node = row['name'], row['node']
-        if not flags & set(['DELETE', 'DRBD_DELETE']) or not XCP_VOLUME.match(res):
+    for ref, v in sorted(m.vdis.items(), key=lambda kv: kv[1]['uuid']):
+        sr = m.srs.get(v['SR'])
+        if sr is None or sr['type'] != 'linstor' or \
+                ('host_' + hv.href not in v['sm_config'] and not hv.tap_vdis.get(v['uuid'])):
             continue
-        key = ('C31', node, res)
-        title = 'C31 LINSTOR resource %s stuck in a delete on %s' % (res, node)
-        href = linstor_node_host(m, node)
-        evidence = ['LINSTOR flags it %s' % ', '.join(sorted(flags))]
-        problems, unknowns = [], []
-        hv = a.view(href) if href is not None else None
-        mref = m.sr_master(m.sr_by_uuid[lin[0]])
-        if hv is None or hv.doc is None or mref is None or a.view(mref).doc is None:
-            out.append(ev(key, 'C31', UNKNOWN, hv.uuid if hv else None, title,
-                          'LINSTOR node %s is not a host this run read' % node, evidence))
-            continue
-        rec = a.drbd_all.get(hv.uuid) or {}
-        det = (a.drbd_detail.get(hv.uuid) or {}).get(res)
-        if not rec.get('ok'):
-            unknowns.append('the DRBD resources on %s were not listed' % hv.name)
-        elif res in rec['value']:
-            problems.append('it is still in the kernel of %s' % hv.name)
-        if det is None or det.get('error'):
-            unknowns.append('what is left of it on %s was not read' % hv.name)
-        else:
-            if det.get('res_file'):
-                problems.append('%s/%s.res is still there' % (LINSTOR_D, res))
-            if det.get('lv_error'):
-                unknowns.append(det['lv_error'])
-            elif det.get('lv'):
-                problems.append('its LV %s is still there' % det['lv'].get('name'))
-            if det.get('by_res'):
-                problems.append('%s/%s is still there' % (DRBD_BY_RES, res))
-            if det.get('openers'):
-                problems.append('%s has it open' % canon(det['openers'])[:120])
-            elif det.get('openers_error') and not det.get('openers_gone'):
-                unknowns.append('its openers were not read: %s' % det['openers_error'])
-        if row.get('in_use') is True:
-            problems.append('LINSTOR reads it in use')
-        others = [r for r in val['resources'] if r['name'] == res and r['node'] != node and
-                  not set(r.get('flags') or ()) & set(['DELETE', 'DRBD_DELETE'])]
-        full = [r for r in others if not node_diskless(r)]
-        if not node_diskless(row) and not full:
-            problems.append('it is the last diskful copy')
-        bad = [r['node'] for r in full if any(v.get('disk') != 'UpToDate' for v in r.get('vols') or [])]
-        if not full:
-            problems.append('no other node holds an UpToDate copy')
-        elif bad:
-            problems.append('the copies on %s are not UpToDate' % ', '.join(bad))
-        counts = (a.sm_needles.get(hv.uuid) or {}).get('Empty dev path')
-        if counts:
-            evidence.append('SMlog on %s has %d "Empty dev path" line(s): every plug of a volume stuck like this fails '
-                            'on that node' % (hv.name, counts))
-        verdict, reason = verdict_of(uniq(problems), uniq(unknowns), [])
-        if verdict == FIX:
-            reason = ('nothing of it is left on %s and the other copies are UpToDate, but the controller still holds it: '
-                      'LINSTOR before 1.35 never retries the delete. linstor resource delete re-runs it'
-                      % hv.name)
-        item = {'cls': 'C31', 'phase': 'L', 'action': 'linstor-delete', 'host': m.hosts[mref]['uuid'], 'node': node,
-                'res': res, 'lin_sr': lin[0]}
-        out.append(ev(key, 'C31', verdict, hv.uuid, title, reason, evidence, sig=[res, node, sorted(flags)],
-                      item=item if verdict == FIX else None))
+        seen, p = set([v['uuid']]), v['sm_config'].get('vhd-parent')
+        while p and p not in seen:
+            seen.add(p)
+            r = m.vdi_by_uuid.get(p)
+            if r is None:
+                out.append((v['uuid'], p))
+                break
+            p = m.vdis[r]['sm_config'].get('vhd-parent')
     return out
+
+
+def volume_needed(a, it):
+    href = linstor_node_host(a.model, it['node'])
+    hv = a.view(href) if href is not None else None
+    if hv is None or hv.doc is None:
+        return True
+    users, unknowns, waits, paused = volume_users(a, hv, it['res'])
+    return bool(users or unknowns or waits)
+
+
+def make_available_cmd(a, it):
+    ctl = (a.linstor_db.get('value') or {}).get('controller') if a is not None and a.linstor_db.get('ok') else None
+    return 'linstor %sresource make-available %s %s' % ('--controllers=%s ' % ctl if ctl else '', it['node'], it['res'])
+
+
+def volume_back_text(node, back):
+    flags = back.get('flags') or []
+    if [f for f in flags if 'DISKLESS' in f]:
+        return ('back on %s diskless as %s (SM removes that row again when the disk is detached there)'
+                % (node, back.get('path')))
+    return 'back on %s as %s, not diskless (LINSTOR flags: %s)' % (node, back.get('path'), ', '.join(flags) or 'none')
+
+
+def linstor_sr_of(a, lin, val, res):
+    group = (val['rds'].get(res) or {}).get('group')
+    for sru in lin:
+        kv = (a.linstor_kv or {}).get(sru) or {}
+        if group and kv.get('ok') and kv['value'].get('kv') == group:
+            return sru
+    return lin[0]
+
+
+def volume_user_text(m, hv, u):
+    if u['kind'] == 'tap':
+        return 'tapdisk pid %s on %s (minor %s, state %s) serves %s, a disk with this volume in its chain' % (
+            u['pid'], hv.name, u['minor'], tap_state_text(u['state']), disk_use_text(m, u['vdi']))
+    return 'sm-config of %s, a disk with this volume in its chain, carries host_%s (%s): SM has it activated on %s' % (
+        disk_use_text(m, u['vdi']), hv.href, u['mode'], hv.name)
+
+
+def eval_stuck_deletes(a, opts):
+    val = a.linstor_db.get('value') if a.linstor_db.get('ok') else None
+    lin = [sr['uuid'] for sr in a.model.srs.values() if sr['type'] == 'linstor' and sr['PBDs']]
+    if not val or not lin:
+        return []
+    recs = []
+    for row in val['resources']:
+        if set(row.get('flags') or ()) & LINSTOR_DELETING and XCP_VOLUME.match(row['name']):
+            recs.append(stuck_delete(a, val, lin, row))
+    out = []
+    for r in recs:
+        held = [x for x in recs if x['res'] == r['res'] and x['verdict'] != FIX]
+        if r['verdict'] == FIX and held:
+            r = dict(r, verdict=WAIT, reason=(
+                'it waits for the row of the same volume on %s, which is in a delete too and cannot be finished now '
+                '(%s): a delete here makes LINSTOR work on both rows, and LINSTOR has been seen to keep this one while '
+                'that one stands. Run this again once that row is gone'
+                % (held[0]['node'], held[0]['reason'].split('; ')[0])))
+        out.append(ev(r['key'], 'C31', r['verdict'], r['host'], r['title'], r['reason'], r['evidence'], sig=r['sig'],
+                      item=r['item'] if r['verdict'] == FIX else None))
+    return out
+
+
+def stuck_delete(a, val, lin, row):
+    m = a.model
+    flags = set(row.get('flags') or ())
+    res, node = row['name'], row['node']
+    evidence = ['LINSTOR flags it %s' % ', '.join(sorted(flags))]
+    out = {'key': ('C31', node, res), 'res': res, 'node': node, 'host': None, 'sig': None, 'item': None,
+           'title': 'C31 LINSTOR resource %s stuck in a delete on %s' % (res, node), 'evidence': evidence}
+    href = linstor_node_host(m, node)
+    problems, unknowns = [], []
+    hv = a.view(href) if href is not None else None
+    lin_sr = linstor_sr_of(a, lin, val, res)
+    mref = m.sr_master(m.sr_by_uuid[lin_sr])
+    if hv is not None:
+        out['host'] = hv.uuid
+    if hv is None or hv.doc is None or mref is None or a.view(mref).doc is None:
+        return dict(out, verdict=UNKNOWN, reason='LINSTOR node %s is not a host this run read' % node)
+    own = (hv.identity or {}).get('hostname')
+    if own != node:
+        return dict(out, verdict=UNKNOWN, reason='LINSTOR node %s was matched to host %s, which calls itself %s, so '
+                                                 'which host holds what is left of the row is not established'
+                                                 % (node, hv.name, own))
+    rec = a.drbd_all.get(hv.uuid) or {}
+    det = (a.drbd_detail.get(hv.uuid) or {}).get(res)
+    if not rec.get('ok'):
+        unknowns.append('the DRBD resources on %s were not listed' % hv.name)
+    elif res in rec['value']:
+        problems.append('it is still in the kernel of %s' % hv.name)
+    if det is None or det.get('error'):
+        unknowns.append('what is left of it on %s was not read' % hv.name)
+    else:
+        if det.get('res_file'):
+            problems.append('%s/%s.res is still there' % (LINSTOR_D, res))
+        if det.get('lv_error'):
+            unknowns.append(det['lv_error'])
+        elif det.get('lv'):
+            problems.append('its LV %s is still there' % det['lv'].get('name'))
+        if det.get('by_res'):
+            problems.append('%s/%s is still there' % (DRBD_BY_RES, res))
+        if det.get('openers'):
+            problems.append('%s has it open' % canon(det['openers'])[:120])
+        elif det.get('openers_error') and not det.get('openers_gone'):
+            unknowns.append('its openers were not read: %s' % det['openers_error'])
+    if row.get('in_use') is True:
+        problems.append('LINSTOR reads it in use')
+    others = [r for r in val['resources'] if r['name'] == res and r['node'] != node and
+              not set(r.get('flags') or ()) & LINSTOR_DELETING]
+    full = [r for r in others if not node_diskless(r)]
+    if not node_diskless(row) and not full:
+        problems.append('it is the last diskful copy')
+    bad = [r['node'] for r in full if any(v.get('disk') != 'UpToDate' for v in r.get('vols') or [])]
+    if not full:
+        problems.append('no other node holds an UpToDate copy')
+    elif bad:
+        problems.append('the copies on %s are not UpToDate' % ', '.join(bad))
+    counts = (a.sm_needles.get(hv.uuid) or {}).get('Empty dev path')
+    if counts:
+        evidence.append('SMlog on %s has %d "Empty dev path" line(s): every plug of a volume stuck like this fails '
+                        'on that node' % (hv.name, counts))
+    users, more, waits, paused = volume_users(a, hv, res)
+    unknowns.extend(more)
+    evidence.extend(volume_user_text(m, hv, u) for u in users)
+    for f in paused:
+        text = 'sm-config of %s, a disk with this volume in its chain, carries paused' % disk_use_text(m, f)
+        if users:
+            evidence.append('%s: SM paused its tapdisk(s) and has not resumed them' % text)
+        else:
+            waits.append('%s, and no tapdisk or host_ key on %s names a disk of that chain: the delete is judged again '
+                         'once that pause has ended (a pause that never ends is a finding of its own)' % (text, hv.name))
+    verdict, reason = verdict_of(uniq(problems), uniq(unknowns), uniq(waits))
+    taps = [u for u in users if u['kind'] == 'tap']
+    if verdict == FIX and users:
+        who = ('%stapdisk pid %s on %s' % ('paused ' if (taps[0]['state'] or 0) & 0x20 else '', taps[0]['pid'], hv.name)
+               if taps else 'a disk SM has activated on %s (the host_ key of VDI %s)' % (hv.name, users[0]['vdi']))
+        reason = ('%s needs this volume and cannot get it while the stuck row stands: SM answers "Empty dev path" for '
+                  'a row with no device. Nothing of the row is left on %s and the other copies are UpToDate, so linstor '
+                  'resource delete finishes it, and linstor resource make-available then puts the volume back there '
+                  'diskless, as SM itself does for a volume a host needs; resuming a paused tapdisk is a step of its '
+                  'own' % (who, hv.name))
+    elif verdict == FIX:
+        reason = ('nothing of it is left on %s and the other copies are UpToDate, but the controller still holds it: '
+                  'LINSTOR before 1.35 never retries the delete, and no tapdisk and no host_ key on %s names a disk '
+                  'with this volume in its chain. linstor resource delete re-runs it' % (hv.name, hv.name))
+    item = {'cls': 'C31', 'phase': 'L', 'action': 'linstor-delete', 'host': m.hosts[mref]['uuid'], 'node': node,
+            'res': res, 'lin_sr': lin_sr, 'runs_on': hv.uuid}
+    disks = sorted(set(u['vdi'] for u in users))
+    if users:
+        item.update(again=True, disks=disks)
+    return dict(out, verdict=verdict, reason=reason, sig=[res, node, sorted(flags), disks], item=item)
 
 
 def eval_satellites(a, opts):
@@ -25610,7 +25860,10 @@ def describe_item(model, it):
             it['res'], hn, u', which frees port %s there' % it['port'] if it.get('port') else u'')
     if a == 'linstor-delete':
         return u'delete LINSTOR resource %s on node %s, stuck in a delete with nothing left there (linstor resource ' \
-               u'delete)' % (it['res'], it['node'])
+               u'delete)%s' % (it['res'], it['node'], (
+                   u', then make it available there again diskless (linstor resource make-available): in use on that '
+                   u'node by %s' % u', '.join(disk_label(model, d) for d in (it.get('disks') or [])[:3]))
+                   if it.get('again') else u'')
     if a == 'satellite-restart':
         return u'restart linstor-satellite on %s: DRBD stays up, and its resources and roles are compared before and ' \
                u'after' % hn
@@ -26045,7 +26298,8 @@ def short_item(model, it):
     if a == 'drbd-down':
         return u'DRBD resource %s' % it.get('res')
     if a == 'linstor-delete':
-        return u'LINSTOR %s on %s' % (it.get('res'), it.get('node'))
+        return u'LINSTOR %s on %s%s' % (it.get('res'), it.get('node'),
+                                        u', then back diskless' if it.get('again') else u'')
     if a == 'satellite-restart':
         return u'LINSTOR satellite'
     if a == 'domain-remove':
@@ -30095,8 +30349,12 @@ class Engine(object):
 
     def phase_l(self, items):
         self.batch, self.pending = None, list(items)
+        self.lin_retry = []
         try:
             self.phase_l_items(items)
+            while self.lin_retry and not self.halt:
+                checkpoint()
+                self.linstor_delete(self.lin_retry.pop(0), last=True)
         finally:
             self.batch, self.pending = None, []
 
@@ -30266,25 +30524,76 @@ class Engine(object):
                                                                                     ['no detail'])[:3]))
         self.result(it, 'fixed', text)
 
-    def linstor_delete(self, it):
+    def fail_with(self, it, why, cmd):
+        try:
+            self.fail_item(it, why)
+        finally:
+            say(u'      %s' % cmd)
+
+    def linstor_delete(self, it, last=False):
         h = self.host(it['host'])
+        node = it['node']
         fresh, e, why = self.fresh_check(h, it)
         if e is None:
             db = fresh.linstor_db.get('value') if fresh.linstor_db.get('ok') else None
-            if db is not None and not [r for r in db['resources'] if r['name'] == it['res'] and r['node'] == it['node']]:
-                return self.result(it, 'already-fixed', 'LINSTOR no longer lists it on %s' % it['node'])
-            return self.result(it, 'skipped', why)
+            if db is None or [r for r in db['resources'] if r['name'] == it['res'] and r['node'] == node]:
+                return self.result(it, 'skipped', why)
+            if not it.get('again') or not volume_needed(fresh, it):
+                return self.result(it, 'already-fixed', 'LINSTOR no longer lists it on %s' % node)
         self.act_on(it)
+        args = {'node': node, 'res': it['res']}
+        if it.get('again'):
+            args['again'] = True
+        cmd = make_available_cmd(fresh, it)
         try:
-            res = self.ctx.transport.call(h, 'linstor-delete', {'node': it['node'], 'res': it['res']}, timeout=240)
+            res = self.ctx.transport.call(h, 'linstor-delete', args, timeout=240)
         except CallError as exc:
-            self.fail_item(it, call_outcome(exc, 'deletes %s on %s through LINSTOR' % (it['res'], it['node'])))
+            why = call_outcome(exc, 'deletes %s on %s through LINSTOR' % (it['res'], node))
+            if it.get('again') and getattr(exc, 'delivered', None) is not False:
+                self.fail_with(it, '%s. If LINSTOR no longer lists the row on %s, a disk in use there has no device for '
+                                   'this volume until SM or the command on the next line makes one' % (why, node), cmd)
+            self.fail_item(it, why)
         self.j.rec('linstor_delete', seq=it['seq'], result=res)
+        over = res.get('already') or res.get('done')
+        if not over and res.get('siblings'):
+            both = [x for x in self.plan if x.get('action') == 'linstor-delete' and x.get('res') == it['res'] and
+                    x.get('node') in res['siblings']]
+            if both and not last:
+                self.lin_retry.append(it)
+            return self.result(it, 'skipped', 'LINSTOR took the delete and still has the row in a delete; the row of '
+                                              'the same volume on %s is in a delete too, and LINSTOR has been seen to '
+                                              'keep one while the other stands%s'
+                               % (', '.join(res['siblings'][:3]),
+                                  ': it is tried once more at the end of this step' if both and not last else
+                                  '. Run the tool again once that row is gone; if both stay, a new delete does not '
+                                  'finish them'))
+        back = res.get('again') or {}
+        kept = res.get('kept')
         if res.get('already'):
-            return self.result(it, 'already-fixed', 'LINSTOR no longer lists it on %s' % it['node'])
-        if not res.get('done'):
-            self.fail_item(it, '; '.join((res.get('problems') or ['no detail'])[:4]))
-        self.result(it, 'fixed', 'LINSTOR no longer lists it on %s' % it['node'])
+            head = 'LINSTOR had ended the delete on %s by itself' % node
+        elif kept is not None:
+            head = 'LINSTOR ended the delete on %s' % node
+        else:
+            head = 'the stuck row on %s is gone' % node
+        if kept is not None:
+            head += ' and keeps the row (flags: %s)' % (', '.join(kept) or 'none')
+        if not over:
+            text = '; '.join((res.get('problems') or ['no detail'])[:4])
+            if it.get('again') and 'again' in res and not back.get('ok'):
+                self.fail_with(it, '%s; and the volume was not made available on %s again (%s), so a disk in use '
+                                   'there has no device for it until SM or the command on the next line makes one'
+                               % (text, node, back.get('why') or 'no answer'), cmd)
+            if back.get('ok'):
+                text += '; %s' % volume_back_text(node, back)
+            self.fail_item(it, text)
+        if not it.get('again'):
+            return self.result(it, 'already-fixed' if res.get('already') else 'fixed',
+                               'LINSTOR no longer lists it on %s' % node if kept is None else head)
+        if not back.get('ok'):
+            self.fail_with(it, '%s, but the volume was not made available there again (%s), so a disk in use there has '
+                               'no device for it until SM or the command on the next line makes one'
+                           % (head, back.get('why') or 'no answer'), cmd)
+        self.result(it, 'fixed', '%s; %s' % (volume_back_text(node, back), head))
 
     def satellite_restart(self, it):
         h = self.host(it['host'])
@@ -33621,6 +33930,12 @@ def flush_input():
         pass
 
 
+ASK_SLICE = 0.2
+ASK_STOPPED = object()
+ASK_STOP_NOTE = u'taken as no'
+ASK_END_NOTE = u'the run is ending'
+
+
 def read_answer(timeout):
     try:
         fd = sys.stdin.fileno()
@@ -33628,12 +33943,39 @@ def read_answer(timeout):
         fd = None
     if fd is None:
         return getattr(sys.stdin, 'buffer', sys.stdin).readline()
-    if not select.select([fd], [], [], timeout)[0]:
-        return None
-    return os.read(fd, 4096)
+    end = _now() + timeout
+    while True:
+        if _PENDING[0] is not None:
+            return ASK_STOPPED
+        left = end - _now()
+        if left <= 0:
+            return None
+        if select.select([fd], [], [], min(left, ASK_SLICE))[0]:
+            try:
+                return os.read(fd, 4096)
+            except OSError:
+                return b''
 
 
 def ask(question):
+    told, was, doing = _SIGNALS[0], _STOP_NOTE[0], _WAITING[0]
+    _STOP_NOTE[0], _WAITING[0], _ASKING[0] = _ASK_NOTE[0] or ASK_STOP_NOTE, None, True
+    try:
+        return ask_loop(question, told)
+    except KeyboardInterrupt:
+        say(u'')
+        raise
+    finally:
+        _STOP_NOTE[0], _WAITING[0], _ASKING[0] = ASK_END_NOTE if _PENDING[0] is not None else was, doing, False
+
+
+def ask_stopped(told):
+    if _SIGNALS[0] == told:
+        say(u'(%s received before the question: taken as no)' % _signame(_PENDING[0]))
+    return False
+
+
+def ask_loop(question, told):
     try:
         shown = sys.stdout.isatty()
     except (AttributeError, ValueError):
@@ -33641,6 +33983,8 @@ def ask(question):
     stream = sys.stdout if shown else sys.stderr
     out = getattr(stream, 'buffer', stream)
     while True:
+        if _PENDING[0] is not None:
+            return ask_stopped(told)
         flush_input()
         output_note(_text(question).rstrip())
         output_sync()
@@ -33650,6 +33994,8 @@ def ask(question):
         except (IOError, OSError, ValueError, RuntimeError, TypeError):
             pass
         line = read_answer(ASK_TIMEOUT)
+        if line is ASK_STOPPED:
+            return ask_stopped(told)
         if line is None:
             say(u'')
             say(u'No answer for %s: taken as no.' % format_age(ASK_TIMEOUT))
@@ -33787,6 +34133,7 @@ def apply_checked(ctx, opts, audits, final, plan, ha):
             say(u'Nothing is left to apply. Nothing was changed.')
             return 1
         if not answer(u'Apply %s, what is left of the list? [yes/no] ' % num_list(it['seq'] for it in run_)):
+            _PENDING[0] = None
             say(u'Nothing was changed.')
             return 1
         why = master_problem(ctx)
@@ -33892,17 +34239,20 @@ def round2(ctx, eng, done, plan, ha, final=None):
                 say((u' ' if i == 0 else u'   ') + line)
         round2_details(ctx, eng, done[-1], auto + own_ask + new, ha if cycle else None, final)
     if asked:
-        was = _STOP_NOTE[0]
-        _STOP_NOTE[0] = u'the second round will not start; answer the question to end the run'
         lock_note(asking())
-        yes = answer(u'Apply %s too%s? [yes/no] '
-                     % (num_list(it['seq'] for it in asked),
-                        u', with HA off and on again around the xapi restart(s)' if cycle else u''))
-        _STOP_NOTE[0] = was
+        _ASK_NOTE[0] = u'taken as no: the second round is not started, and the run ends with its report'
+        try:
+            yes = answer(u'Apply %s too%s? [yes/no] '
+                         % (num_list(it['seq'] for it in asked),
+                            u', with HA off and on again around the xapi restart(s)' if cycle else u''))
+        finally:
+            _ASK_NOTE[0] = None
         lock_note('applying the changes (run %s)' % eng.run_id)
         if not yes:
             own_ask, new = [], []
-        if round2_stopped():
+        if _PENDING[0] is not None:
+            if yes:
+                round2_stopped()
             return False
     items = auto + own_ask + new
     if not items:
