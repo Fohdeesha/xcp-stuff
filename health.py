@@ -24,12 +24,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+from typing import Any
 from urllib.parse import urlsplit
 import atexit
 import base64
 import calendar
 import fnmatch
 import getopt
+import http.client
 import ipaddress
 import json
 import os
@@ -46,6 +48,7 @@ import time
 import traceback
 import types
 import unicodedata
+import xml.parsers.expat
 import xmlrpc.client
 
 
@@ -53,11 +56,13 @@ import xmlrpc.client
 # ======================================================================================
 # --- config ----------------------------------------------------------------------------
 
-SCRIPT_VERSION = "3.31"
+SCRIPT_VERSION = "3.32"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
 MAX_PARALLEL_HOSTS = 8           # hosts collected at once (HEALTH_MAX_PARALLEL overrides)
+POOL_ASK_STUCK_MAX = 2           # other hosts that may get stuck on the pool questions too:
+                                 # each can take REMOTE_CMD_TIMEOUT, on storage they may share
 PROGRESS_INTERVAL = 15           # seconds between 'still waiting on ...' lines, tty only
 LOCAL_CMD_TIMEOUT = 10           # max seconds a local command may run (hung xoa-updater etc)
 XO_REDIS_TIMEOUT = 2             # reading xo's server records straight from redis: 0.002s
@@ -601,7 +606,7 @@ class Fact(object):
 
     def __init__(self, ok_, value=None, error=None):
         self.ok = ok_
-        self.value = value
+        self.value = value  # type: Any        # whatever JSON the collector sent
         self.error = error
 
     def __repr__(self):
@@ -714,7 +719,8 @@ def xo_server_address(text):
     text = (text or "").strip()
     m = _XO_URL_RE.match(text)
     if not m:
-        return split_host_port(_LOOSE_URL_RE.match(text).group(1))
+        loose = _LOOSE_URL_RE.match(text)      # every part is optional: it always matches
+        return split_host_port(loose.group(1) if loose else "")
     host = m.group(5)
     if host.startswith("["):
         host = host[1:-1]
@@ -2390,10 +2396,15 @@ def _job_has_vm(vms, vm):
         return False
     pattern = dict(vms)
     pattern["type"] = "VM"
+    # pool uuid not read: the rest of the pattern can still rule the VM out, but not in
+    pool_unread = "$pool" in pattern and not vm["$pool"]
+    if pool_unread:
+        del pattern["$pool"]
     try:
-        return xo_value_match(pattern, vm)
+        hit = xo_value_match(pattern, vm)
     except ValueError:
         return None
+    return None if hit and pool_unread else hit
 
 
 def _prefer_nbd(settings, schedule_ids, vm_uuid):
@@ -2578,7 +2589,7 @@ class Pool(object):
             if self.payload.get("ok") is False and self.payload.get("error"):
                 # the whole pool collection failed: every pool fact carries its reason
                 return result.Fact(False, error=self.payload["error"])
-            return result.Fact(False, error="not collected")
+            return result.Fact(False, error=self.error or "not collected")
         return result.wrap(self.payload, key)
 
     def networks(self):
@@ -2650,7 +2661,7 @@ DEFAULT_CMD_TIMEOUT = 60
 # Whole-run budget. Every command's timeout is clamped to what is left of it, so a host
 # whose xapi is wedged answers with a partial document full of explicit errors instead of
 # hanging until the transport gives up and the report loses the host entirely.
-DEADLINE = [None]
+DEADLINE = [None]  # type: list
 
 # Where a host's time actually went. Every command run on a host goes through run() or
 # grep_scan(), so this is complete by construction rather than by remembering to
@@ -2795,10 +2806,11 @@ def _decode(b):
 
 
 # Every child running right now, so a SIGTERM to the collector can take them with it: each
-# is in its own session (setsid), so nothing else would. A dict used as a set, guarded by
-# its lock - run() threads and the signal handler both touch it.
+# is in its own session (setsid), so nothing else would. A dict used as a set, and without
+# a lock on purpose: the handler runs ON the main thread, so one that thread was holding
+# when the signal came would never be released (an RLock is no better on 2.7, where it is
+# Python code a signal can land inside). Each use is one dict operation, atomic as it is.
 LIVE = {}
-LIVE_LOCK = threading.Lock()
 
 
 def _popen(argv, stdout=subprocess.PIPE):
@@ -2825,8 +2837,7 @@ def _popen(argv, stdout=subprocess.PIPE):
             # 3.6 under LANG=C encodes with the ascii filesystem codec and raises too
             argv = [a.encode("utf-8") if isinstance(a, _TEXT) else a for a in argv]
         proc = subprocess.Popen(argv, **kwargs)
-        with LIVE_LOCK:
-            LIVE[proc.pid] = proc
+        LIVE[proc.pid] = proc
         return proc, devnull
     except Exception:
         devnull.close()
@@ -2834,8 +2845,7 @@ def _popen(argv, stdout=subprocess.PIPE):
 
 
 def _forget(proc):
-    with LIVE_LOCK:
-        LIVE.pop(proc.pid, None)
+    LIVE.pop(proc.pid, None)
 
 
 def _kill(proc):
@@ -2855,9 +2865,7 @@ def _kill(proc):
 
 def kill_live_children():
     """Every running child's group, SIGKILLed - for the SIGTERM/SIGHUP handler."""
-    with LIVE_LOCK:
-        procs = list(LIVE.values())
-    for proc in procs:
+    for proc in list(LIVE.values()):
         _kill(proc)
 
 
@@ -2989,30 +2997,64 @@ def xe(args, timeout=DEFAULT_CMD_TIMEOUT, canary=True):
     return r
 
 
-def read_bounded(path, timeout=2.0, limit=None):
-    """read_file on a thread given up after `timeout`: (text or None, answered).
+# Reads that had not answered when read_bounded() stopped waiting: path -> its thread.
+PENDING_READS = {}
+
+
+def read_bounded(paths, timeout=2.0):
+    """read_file on every path at once, each on its own thread: {path: (text or None,
+    answered)}, after `timeout` seconds - for ALL of them - or what the run budget has left.
 
     For the /proc files of a process in D state that take THAT process's locks - io and
     stack take its cred_guard_mutex, which execve holds while it opens the binary, and
     cmdline takes its mmap_sem (linux 4.19 fs/proc/base.c) - so a process exec'ing off a
     dead mount blocks a plain read of them, with no timeout, on the very host this is
-    diagnosing. A read that does not answer is left behind on its daemon thread.
+    diagnosing. Together rather than in turn, because such a host has them by the dozen,
+    and at 2s apiece they used up the whole run before the mounts were looked at.
+
+    A read that does not answer is left behind on its daemon thread. Asked for again while
+    it is still blocked, it is simply still unanswered: no second thread, and no wait. One
+    that has answered since is read afresh, so the caller sees that it moved.
+
+    `answered` is None for a read that was never made - no budget left, or no thread to be
+    had - which says nothing about the process, where False says it is blocked.
     """
-    box = {}
+    out = dict((path, (None, None)) for path in paths)  # type: dict
+    timeout = _clamp(timeout)
+    if timeout is None or not out:
+        return out
+    box, workers = {}, {}
 
-    def reader():
-        box["text"] = read_file(path) if limit is None else read_file(path, limit)
+    def reader(path):
+        box[path] = read_file(path)
 
-    worker = threading.Thread(target=reader)
-    worker.daemon = True
-    CURRENT[0] = "read " + path
-    worker.start()
-    worker.join(timeout)
-    CURRENT[0] = ""
-    if worker.is_alive():
-        ABANDONED.append("read " + path)
-        return None, False
-    return box.get("text"), True
+    CURRENT[0] = "read " + min(out) + (" and %d more" % (len(out) - 1) if len(out) > 1 else "")
+    try:
+        for path in out:
+            if path in PENDING_READS:
+                if PENDING_READS[path].is_alive():
+                    out[path] = (None, False)
+                    continue
+                del PENDING_READS[path]
+            worker = threading.Thread(target=reader, args=(path,))
+            worker.daemon = True
+            try:
+                worker.start()
+            except (RuntimeError, threading.ThreadError):
+                continue            # no thread to be had; 2.7's is no RuntimeError
+            workers[path] = worker
+        deadline = _mono() + timeout
+        for path, worker in workers.items():
+            worker.join(max(0.0, deadline - _mono()))
+            if worker.is_alive():
+                out[path] = (None, False)
+                PENDING_READS[path] = worker
+                ABANDONED.append("read " + path)
+            else:
+                out[path] = (box.get(path), True)
+    finally:
+        CURRENT[0] = ""
+    return out
 
 
 def read_file(path, limit=None):
@@ -3448,8 +3490,12 @@ def _uptime():
         return None
 
 
-def _proc_io(pid):
-    """/proc/PID/io as it stands, or "" - the byte and syscall counters, unparsed.
+# What _proc_io gives for an io that is blocked. One that was never read is None.
+IO_BLOCKED = "(io not readable)"
+
+
+def _proc_io(pids):
+    """{pid: /proc/PID/io as it stands, or ""} - the byte and syscall counters, unparsed.
 
     Compared verbatim against a later reading, so there is nothing to parse: every counter
     in it only ever grows, and it grows only when the process gets somewhere. It is the
@@ -3459,15 +3505,33 @@ def _proc_io(pid):
     "" when the kernel was built without CONFIG_TASK_IO_ACCOUNTING, which is not an error:
     it then contributes no evidence in either direction and the CPU figure decides alone.
 
-    Read on a bounded thread: io takes the process's cred_guard_mutex, which a process
-    exec'ing off a dead mount holds. One that does not answer reads as a fixed text, so
-    two samples of it compare equal and the CPU figure decides - and a process whose io
-    cannot be read is itself evidence of where it is stuck.
+    Read on bounded threads: io takes the process's cred_guard_mutex, which a process
+    exec'ing off a dead mount holds. One that does not answer is IO_BLOCKED, and the CPU
+    figure decides (see _still_stuck) - and a process whose io cannot be read is itself
+    evidence of where it is stuck.
     """
-    text, answered = read_bounded("/proc/%d/io" % pid)
-    if not answered:
-        return "(io not readable)"
-    return text or ""
+    reads = read_bounded(["/proc/%d/io" % pid for pid in pids])
+    found = {}
+    for pid in pids:
+        text, answered = reads["/proc/%d/io" % pid]
+        found[pid] = (text or "") if answered else None if answered is None else IO_BLOCKED
+    return found
+
+
+def _still_stuck(before, now):
+    """What to compare the next look with, or None if the process got somewhere between
+    these two (starttime, cpu_ticks, io) - or is gone, or no longer in D.
+
+    An io not read this time is no evidence that it moved: dropping the process for it
+    would print a green None over a wedge. The last reading is kept for the next look. One
+    that was blocked and has now answered did move; one never read before says nothing."""
+    if now is None or now[:2] != before[:2]:
+        return None
+    if now[2] is None or now[2] == IO_BLOCKED:
+        return before if before[2] is not None else now
+    if before[2] is None or before[2] == now[2]:
+        return now
+    return None
 
 
 # PF_KTHREAD from include/linux/sched.h (4.19): the kernel's own word on what a kernel
@@ -3501,12 +3565,12 @@ def _d_state_procs(pids=None):
     /proc/PID/stat is served out of kernel memory without taking the process's locks, so
     the scan itself cannot block on the very mount being investigated - which is the whole
     reason this is the primary signal rather than stat()ing mount points and seeing what
-    hangs. io is the exception, and is read on a bounded thread (see _proc_io).
+    hangs. io is the exception, and is read on bounded threads (see _proc_io).
 
-    The value carries the identity AND the progress evidence, so two samples compare with
-    a single ==: the same process (starttime pins it - a pid freed and reused in between
-    is a different process and must not inherit the first one's history), which has not
-    consumed a tick of CPU or completed a byte of I/O since the last look.
+    The value carries the identity AND the progress evidence, which _still_stuck compares
+    between two samples: the same process (starttime pins it - a pid freed and reused in
+    between is a different process and must not inherit the first one's history), which
+    has not consumed a tick of CPU or completed a byte of I/O since the last look.
 
     `pids` narrows the scan to a set already under suspicion, which is all the later
     samples need and saves re-reading every process on the host.
@@ -3522,22 +3586,23 @@ def _d_state_procs(pids=None):
             continue                      # exited between listdir and open: not an error
         state, starttime, cpu = parse_proc_stat(text)
         if state == "D" and starttime is not None:
-            found[pid] = (starttime, cpu, _proc_io(pid))
-    return found
+            found[pid] = (starttime, cpu)
+    io = _proc_io(sorted(found))
+    return dict((pid, seen + (io[pid],)) for pid, seen in found.items())
 
 
-def _proc_cmdline(pid):
-    """The command line, or "" when it is empty or could not be read.
+def _proc_cmdlines(pids):
+    """{pid: its command line, or "" when it is empty or could not be read}.
 
     NUL-separated, and deliberately not /proc/PID/cmdline's neighbours cwd/exe/root: those
     are symlinks INTO the filesystem, so resolving one belonging to a process stuck on a
     dead mount blocks this collector in exactly the way it is here to detect. cmdline
-    itself takes the process's mmap_sem, so it is read on a bounded thread too.
+    itself takes the process's mmap_sem, so it is read on bounded threads too.
     """
-    raw, _answered = read_bounded("/proc/%d/cmdline" % pid)
-    if not raw:
-        return ""
-    return " ".join(part for part in raw.split("\0") if part).strip()
+    reads = read_bounded(["/proc/%d/cmdline" % pid for pid in pids])
+    return dict((pid, " ".join(
+        part for part in (reads["/proc/%d/cmdline" % pid][0] or "").split("\0")
+        if part).strip()) for pid in pids)
 
 
 # argv prefixes of the commands this collector runs that can be left parked in D state by
@@ -3632,23 +3697,25 @@ def collect_stuck_processes(spec):
         again = _d_state_procs(sorted(watching))
         if again is None:
             return err("could not read /proc")
-        # one == over the whole tuple: still in D, still the same process, and not a tick
-        # of CPU or a byte of I/O since the last sample
-        watching = dict((pid, seen) for pid, seen in watching.items()
-                        if again.get(pid) == seen)
+        if _clamp(delay or 1) is None:
+            # that look read no io at all, and the rest of the window cannot be watched
+            return err("not finished - the run budget was used up")
+        # still in D, still the same process, and not a tick of CPU or a byte of I/O since
+        # the last sample
+        kept = dict((pid, _still_stuck(seen, again.get(pid)))
+                    for pid, seen in watching.items())
+        watching = dict((pid, seen) for pid, seen in kept.items() if seen is not None)
 
     now = _uptime()
     if now is None:
         return err("could not read /proc/uptime")
 
     rows = []
+    cmdlines = _proc_cmdlines(sorted(watching))
     for pid, seen in watching.items():
-        # stack takes the process's cred_guard_mutex, so bounded like io and cmdline
-        stack, _answered = read_bounded("/proc/%d/stack" % pid)
-        stack = stack or ""
         stat = read_file("/proc/%d/stat" % pid) or ""
         flags = proc_flags(stat)
-        cmd = _proc_cmdline(pid)[:120]
+        cmd = cmdlines[pid][:120]
         rows.append({
             "pid": pid,
             "age": int(now - (seen[0] / ticks)),
@@ -3658,10 +3725,16 @@ def collect_stuck_processes(spec):
             # empty-cmdline reading, saying which it used
             "kernel": (bool(flags & PF_KTHREAD) if flags is not None else None),
             "own": _own_command(cmd),
-            "module": fs_module_of(stack),
-            "frame": (stack.splitlines() or [""])[0].strip()[:120],
         })
     rows.sort(key=lambda row: row["age"], reverse=True)
+    shown = rows[:cap] if cap else rows
+    # stack takes the process's cred_guard_mutex, so bounded like io and cmdline - and read
+    # only for the rows that are sent
+    stacks = read_bounded(["/proc/%d/stack" % row["pid"] for row in shown])
+    for row in shown:
+        stack = stacks["/proc/%d/stack" % row["pid"]][0] or ""
+        row["module"] = fs_module_of(stack)
+        row["frame"] = (stack.splitlines() or [""])[0].strip()[:120]
     # counted here, over ALL of them, because the cap below is what the report sees: a
     # tally taken from the sample would be printed as if it described the whole, and on
     # the host this was built for that is 24 of 25 shown being reported as 24 of 589
@@ -3673,7 +3746,7 @@ def collect_stuck_processes(spec):
                  # they really are stuck, and they really were left by this tool
                  "own_probes": len([row for row in rows if row["own"]]),
                  "watched": int(watched),
-                 "rows": rows[:cap] if cap else rows})
+                 "rows": shown})
 
 
 def collect_network_mounts(spec):
@@ -4224,7 +4297,7 @@ def _url_quote(text):
     table keyed by byte strings, so a non-ASCII unicode argument raises KeyError (measured
     on 8.3's python2): it gets UTF-8 bytes, which is what the URL means anyway."""
     try:
-        from urllib import quote              # 2.7
+        from urllib import quote  # 2.7  # pyright: ignore[reportAttributeAccessIssue]
     except ImportError:
         from urllib.parse import quote        # 3
     if sys.version_info[0] < 3 and isinstance(text, _TEXT):
@@ -4821,6 +4894,7 @@ def grep_scan(path, phrases, timeout=180, ignore=None):
     lowered = [p.lower() for p in phrases]
     last = {}
     try:
+        assert proc.stdout is not None        # _popen pipes it by default
         for raw in proc.stdout:
             line = _decode(raw)
             sep = line.find(":")
@@ -5775,25 +5849,41 @@ def _signal_group(proc, sig):
             pass
 
 
+def _group_alive(proc):
+    """Is anything left in the child's process group? Not just the child: a shell dies on
+    SIGTERM at once while what it started may ignore it, and keeps the pipes open."""
+    leader_gone = proc.poll() is not None     # reaps it, or it counts as a member for ever
+    if not hasattr(os, "killpg"):
+        return not leader_gone
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass                                  # not ours to signal, but there
+    return True
+
+
+def _stop_groups(procs):
+    """SIGTERM every group, then SIGKILL what is left of any still there after TERM_GRACE."""
+    for proc in procs:
+        _signal_group(proc, getattr(signal, "SIGTERM", 15))
+    deadline = time.monotonic() + TERM_GRACE
+    left = [p for p in procs if _group_alive(p)]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.02)
+        left = [p for p in left if _group_alive(p)]
+    for proc in left:
+        _signal_group(proc, 9)
+
+
 def kill_all_children():
     """Stop every child still running, and any from starting. For an interrupted run, not
     for normal shutdown. SIGTERM to all, a short grace, then SIGKILL the rest."""
     with _LIVE_LOCK:
         _STOPPING[0] = True
         procs = list(_LIVE)
-    if not procs:
-        return
-    for proc in procs:
-        _signal_group(proc, getattr(signal, "SIGTERM", 15))
-    deadline = time.monotonic() + TERM_GRACE
-    for proc in procs:
-        try:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
-    for proc in procs:
-        if proc.poll() is None:
-            _signal_group(proc, 9)
+    _stop_groups(procs)
 
 
 def _remote_launch(blob):
@@ -5806,17 +5896,6 @@ def _remote_launch(blob):
         sys.stderr.write("Warning: ignoring HEALTH_REMOTE_PYTHON=%r (expected an "
                          "interpreter name or path).\n" % pinned)
     return _REMOTE_LAUNCH % blob
-
-
-def _kill_tree(proc):
-    """SIGTERM the child's group, then SIGKILL it if it is still there after TERM_GRACE."""
-    _signal_group(proc, getattr(signal, "SIGTERM", 15))
-    try:
-        proc.wait(timeout=TERM_GRACE)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc, 9)
 
 
 def run_local_cmd(argv, timeout, env=None, stdin_text=None):
@@ -5842,13 +5921,13 @@ def run_local_cmd(argv, timeout, env=None, stdin_text=None):
         stopping = _STOPPING[0]
     if stopping:
         # started in the instant the run was told to stop: it was never going to be killed
-        _kill_tree(proc)
+        _stop_groups([proc])
     payload = stdin_text.encode("utf-8") if stdin_text is not None else None
     try:
         out, err = proc.communicate(input=payload, timeout=timeout)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        _stop_groups([proc])
         try:
             out, err = proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
@@ -5857,7 +5936,7 @@ def run_local_cmd(argv, timeout, env=None, stdin_text=None):
     except KeyboardInterrupt:
         # only ever raised in the MAIN thread, so this is the serial path; the child is in
         # its own session and never saw the ctrl-C, so it has to be told
-        _kill_tree(proc)
+        _stop_groups([proc])
         raise
     finally:
         with _LIVE_LOCK:
@@ -6385,7 +6464,7 @@ def _fetch(addr, timeout):
                 # apart, and only one of them is safe to act on, so the CLI answers it.
                 raise RedisError("%s is empty" % IDS_KEY)
 
-            sock.sendall(_encode(["MGET"] + [RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 # `len(blobs or [])` would be a TypeError on an integer reply, and a
@@ -6403,6 +6482,8 @@ def _fetch(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             raise RedisError("%s%s disappeared between the two calls" % (RECORD_PREFIX, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("credential db is encrypted (%s%s is %s...)"
                              % (RECORD_PREFIX, ident, ENCRYPTION_PREFIX))
@@ -6486,7 +6567,7 @@ def _fetch_collection(addr, timeout, namespace):
                 raise RedisError("%s is not a set of ids" % ids_key)
             if not ids:
                 return []
-            sock.sendall(_encode(["MGET"] + [prefix + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (prefix, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -6506,6 +6587,8 @@ def _fetch_collection(addr, timeout, namespace):
             # decline: xo-server-db reads hash records through XO's own code
             raise RedisError("%s%s has no string value (deleted mid-read, or stored the "
                              "pre-2024 way, as a hash)" % (prefix, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (prefix, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("%s records are encrypted (%s%s)" % (namespace, prefix, ident))
         record = json.loads(blob)
@@ -6561,7 +6644,7 @@ def _fetch_autoload(addr, timeout):
                 # unlike the server ids, empty is a real and harmless answer here: an
                 # appliance xo-server has never started on has no metadata yet
                 return {}
-            sock.sendall(_encode(["MGET"] + [PLUGIN_RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (PLUGIN_RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -6575,6 +6658,8 @@ def _fetch_autoload(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             continue                      # deleted between the two calls; not our record
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (PLUGIN_RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("plugin metadata is encrypted (%s%s)"
                              % (PLUGIN_RECORD_PREFIX, ident))
@@ -6609,7 +6694,7 @@ def unescape(text):
             if m.group(group) is not None:
                 return chr(int(m.group(group), 16))
         char = m.group(1)
-        return _SIMPLE_ESCAPES.get(char, char)
+        return _SIMPLE_ESCAPES[char] if char in _SIMPLE_ESCAPES else char
     return _ESCAPE_RE.sub(replace, text)
 
 
@@ -9371,7 +9456,8 @@ def xostor_qcow2(pool):
 
 
 def _network_line(pool, key, label, other_config_key):
-    """Shared body of the Migration Network / Backup Network lines."""
+    """Shared body of the Migration Network / Backup Network lines: (line, None) when that
+    settles it, (None, the network) when the caller has more to say."""
     oc = pool.fact("other_config")
     if not oc.ok:
         return unknown(label, "Unknown (could not read pool other-config)"), None
@@ -9414,7 +9500,7 @@ def backup_network(pool, run_env, pinger, routes=None):
     costs nothing more than it did.
     """
     line, net = _network_line(pool, "backup", "Backup Network", "xo:backupNetwork")
-    if line is not None:
+    if net is None:
         return line
 
     if run_env == "host":
@@ -9676,6 +9762,10 @@ KEY = "XO Proxies"
 
 _HTTP_MARK = "<<<HEALTH-HTTP-CODE>>>"
 
+# what xmlrpc.client lets through when the far end is not XAPI - a web page on a 200, a
+# port that does not speak HTTP. Neither is an OSError, a ValueError or an xmlrpc Error.
+_NOT_XAPI = (xml.parsers.expat.ExpatError, http.client.HTTPException)
+
 
 # --------------------------------------------------------------------------------------
 # what the proxy's updater answered
@@ -9755,7 +9845,9 @@ class _Transport(xmlrpc.client.SafeTransport):
         self._timeout = timeout
         self._secure = secure
 
-    def make_connection(self, host):
+    # plain http when not secure: the base class only ever uses the connection as an
+    # HTTPConnection, whatever its declared return type says
+    def make_connection(self, host):  # pyright: ignore[reportIncompatibleMethodOverride]
         if self._secure:
             conn = xmlrpc.client.SafeTransport.make_connection(self, host)
         else:
@@ -9822,12 +9914,15 @@ def _xapi_lookup(record, vm_uuids, timeout=None):
             finally:
                 try:
                     server.session.logout(session)
-                except (OSError, xmlrpc.client.Error, ValueError):
+                except (OSError, xmlrpc.client.Error, ValueError) + _NOT_XAPI:
                     pass
         except _Failure as exc:
             raise XapiError("XAPI answered %s" % exc)
         except (OSError, xmlrpc.client.Error, ValueError) as exc:
+            # before _NOT_XAPI: a dropped connection (RemoteDisconnected) is both
             raise XapiError(_short(exc))
+        except _NOT_XAPI as exc:
+            raise XapiError("no usable XAPI answer (%s)" % _short(exc))
     raise XapiError("its host and the master it named both answered HOST_IS_SLAVE")
 
 
@@ -9892,7 +9987,11 @@ def call_proxy(host, token, method, timeout=None):
 
     curl reads its whole request from stdin (-K -), so the token is never in an argv a
     `ps` could show. `rotated` is True when the proxy sent a new authenticationToken
-    back, which XO would have saved and this does not."""
+    back, which XO would have saved and this does not.
+
+    Always direct, whatever https_proxy says: XO calls its proxies with an agent that
+    never reads those variables. Going through one could also fail where XO does not, and
+    puts its own CONNECT reply ahead of the headers `-D -` prints."""
     if timeout is None:
         timeout = config.XO_PROXY_TIMEOUT
     body = json.dumps({"jsonrpc": "2.0", "id": 0, "method": method})
@@ -9903,7 +10002,7 @@ def call_proxy(host, token, method, timeout=None):
         "data = " + _curl_quoted(body),
     ]) + "\n"
     rc, out, err = transport.run_local_cmd(
-        ["curl", "-sS", "-k", "-X", "POST", "--connect-timeout", "5",
+        ["curl", "-sS", "-k", "--noproxy", "*", "-X", "POST", "--connect-timeout", "5",
          "--max-time", str(timeout), "-D", "-", "-w", "\n" + _HTTP_MARK + "%{http_code}",
          "-K", "-"],
         timeout=timeout + 5, stdin_text=request)
@@ -10545,7 +10644,7 @@ def ping_silent(ips):
     A probe still running when the wait ends answered nothing, so it counts as silent: a
     False default read it as an answer it never gave.
     """
-    results = [None] * len(ips)
+    results = [None] * len(ips)  # type: list
 
     def probe(index, address):
         rc, _out, _err = transport.run_local_cmd(
@@ -10695,7 +10794,7 @@ class Report(object):
         self._section_mark = self._written
         if not self.json_mode:
             return
-        section = {"kind": kind}
+        section = {"kind": kind}  # type: dict
         if host is not None:
             section["name"] = host.name
             section["address"] = host.address
@@ -10815,7 +10914,7 @@ class Report(object):
         that diffing one against another says something. A consumer that wants to know
         when it read this knows that better than the script does.
         """
-        doc = {"script_version": config.SCRIPT_VERSION}
+        doc = {"script_version": config.SCRIPT_VERSION}  # type: dict
         doc.update(self.meta)
         hosts = []
         buckets = {}
@@ -10941,7 +11040,7 @@ def execute(run, workers):
         if out:
             sys.stdout.write(out if out.endswith("\n") else out + "\n")
         if rc != 0:
-            if rc is TRANSPORT_FAILED:
+            if rc is None:                        # TRANSPORT_FAILED
                 sys.stdout.write(colors.yellow("Could not run the command") + "\n")
             elif transport.is_timeout(rc):
                 # the transport's own timeout - a command that itself EXITED 124 (GNU
@@ -11151,7 +11250,7 @@ class Run(object):
         self.password_after_name = False   # the password was the argument after -n
         self.pw_has_backslash = False
         self.host_sweep = False
-        self.transport = None
+        self.transport = None  # type: Any     # a transport.Transport once discovered
         self.hosts = []
         self.pool = model.Pool()
         self.master_address = ""
@@ -11189,6 +11288,7 @@ class Run(object):
         except getopt.GetoptError as exc:
             sys.stderr.write("%s\n" % exc)
             usage(self.run_env)
+            return []          # not reached: usage() exits
         for opt, value in opts:
             if opt in ("-f", "--filter"):
                 self.filter_output = True
@@ -11385,7 +11485,7 @@ def resolve_target_xoa(run, args):
         if code == xodb.SELECT_UNREADABLE:
             _xodb_unreadable("there is no pool list to pick from.\n       Provide the pool "
                              "master's IP and root password as arguments instead.")
-        if code == xodb.SELECT_NONE:
+        if code == xodb.SELECT_NONE or selected is None:
             sys.stderr.write("No host IP provided and no enabled hosts found in xo-db, "
                              "please provide a host IP as an argument\n")
             sys.exit(1)
@@ -11539,7 +11639,7 @@ def discovery_spec():
     down, so this is how it is diffed against xapi's answer on a healthy one - and the
     only way to exercise it on a multi-host pool without stopping anybody's xapi.
     """
-    spec = {"want": ["pool_hosts"]}
+    spec = {"want": ["pool_hosts"]}  # type: dict
     pinned = os.environ.get("HEALTH_HOST_LIST", "")
     if pinned not in ("", "xapi", "statedb"):
         sys.stderr.write("Warning: ignoring HEALTH_HOST_LIST=%s (expected xapi or statedb).\n"
@@ -11562,6 +11662,15 @@ def _host_records(run, payload, forced):
     if listed.ok and not forced:
         return parsers.parse_host_list(listed.value)
     saved = result.wrap(payload, "pool_hosts_db")
+    stopped = payload.get("__incomplete__")
+    if stopped and "pool_hosts_db" not in payload and not listed.ok:
+        # it got stuck before it could answer: what it was stuck on is the fault to look
+        # at, where "not collected" names nothing
+        sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
+                         % (run.seed or "this host", stopped))
+        if "pool_hosts" in payload and not forced:
+            sys.stderr.write("       xapi had not answered either: %s\n" % listed.error)
+        sys.exit(1)
     if not saved.ok:
         sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
                          "       and its saved copy of the pool database could not be read "
@@ -11804,39 +11913,71 @@ def collect_hosts(run):
 
     if run.pool_mode:
         cmd_host = run.host_by_address(run.pool_cmd_host)
-        if cmd_host is not None and cmd_host.reachable:
-            pool_doc = cmd_host.payload.get("pool")
-            stopped = cmd_host.payload.get("__incomplete__")
-            if pool_doc is None and stopped:
-                # the host stopped before the pool questions: every pool line says so
-                pool_doc = {"ok": False, "error": "not asked - %s %s"
-                                                  % (cmd_host.address, stopped)}
-            run.pool.payload = pool_doc or {}
-            run.pool.payload["yum_check"] = cmd_host.payload.get("yum_check") or {
-                "ok": False, "error": ("not asked - %s %s" % (cmd_host.address, stopped)
-                                       if stopped else "not collected")}
-        else:
+        if cmd_host is None or not cmd_host.reachable:
             # the host we meant to ask is unreachable - xapi answers pool-wide questions
             # from any member, so ask one we can reach rather than losing the section
+            if not _collect_pool_elsewhere(run, pool_spec):
+                run.pool.error = "no reachable pool member to ask"
+        elif _stopped_before_pool(cmd_host.payload):
+            # it answered, but got stuck before the pool questions: the same remedy. Set
+            # first, so that if nobody else can say, every pool line gives this reason
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
             _collect_pool_elsewhere(run, pool_spec)
+        else:
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
+
+
+def _stopped_before_pool(payload):
+    """Did this host's collector give up before it reached the pool questions?"""
+    return payload.get("pool") is None and bool(payload.get("__incomplete__"))
+
+
+def _take_pool_answer(run, address, payload):
+    """Make this host's answer the pool's - or, for what it never got to, its reason."""
+    stopped = payload.get("__incomplete__")
+    missing = {"ok": False, "error": "not asked - %s %s" % (address, stopped)
+                                     if stopped else "not collected"}
+    pool_doc = payload.get("pool")
+    if pool_doc is None and stopped:
+        pool_doc = dict(missing)
+    run.pool.payload = pool_doc or {}
+    run.pool.payload["yum_check"] = payload.get("yum_check") or missing
 
 
 def _collect_pool_elsewhere(run, pool_spec):
-    for host in run.hosts:
-        if not host.reachable:
-            continue
+    """Ask the pool questions of another member, until one answers them. True if one did.
+
+    Those that answered in full go before any that got stuck themselves. A host that gets
+    stuck costs up to the whole run budget, and storage that wedged one member may well be
+    shared, so it stops after POOL_ASK_STUCK_MAX of those. Only the slow ones count: a
+    connection refused on the spot costs nothing, and the next host may be fine."""
+    others = sorted((h for h in run.hosts if h.reachable and h.address != run.pool_cmd_host),
+                    key=lambda h: bool((h.payload or {}).get("__incomplete__")))
+    slow = 0
+    for host in others:
+        if slow >= config.POOL_ASK_STUCK_MAX:
+            break
+        progress("Asking %s for the pool's state...\n" % host.address)
+        started = _now()
         try:
             payload = run.transport.collect(host.address, pool_spec)
         except transport.CollectError as exc:
             sys.stderr.write("Failed when trying to read pool state from %s: %s\n"
                              % (host.address, exc))
+            if _now() - started > config.SSH_TIMEOUT:
+                slow += 1                # it timed out rather than being refused
             continue
-        run.pool.payload = payload.get("pool") or {}
-        run.pool.payload["yum_check"] = payload.get("yum_check") or {
-            "ok": False, "error": "not collected"}
+        if _stopped_before_pool(payload):
+            sys.stderr.write("Could not read pool state from %s: %s\n"
+                             % (host.address, payload["__incomplete__"]))
+            if not run.pool.payload:
+                _take_pool_answer(run, host.address, payload)
+            slow += 1
+            continue
+        _take_pool_answer(run, host.address, payload)
         run.pool_cmd_host = host.address
-        return
-    run.pool.error = "no reachable pool member to ask"
+        return True
+    return False
 
 
 def _now():
@@ -12441,17 +12582,17 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
+config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
 parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
 model = _module('model', ['Host', 'Pool'])
 collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
-transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_kill_tree', '_mark_incomplete', '_remote_launch', '_signal_group', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
+transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_group_alive', '_mark_incomplete', '_remote_launch', '_signal_group', '_stop_groups', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
 checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
-xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
+xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_NOT_XAPI', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
 xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])
 runcmd = _module('runcmd', ['TRANSPORT_FAILED', '_run_one', 'execute'])

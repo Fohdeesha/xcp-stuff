@@ -216,3 +216,17 @@ def test_check_ok_and_unknown():
     empty = dict(raw(), vdis=[])
     p = pool(xostor_nbd=fact(empty), pool_uuid=fact(POOL))
     assert checks.xostor_nbd_backups(p, reader([], [])).status == OK
+
+
+def test_an_unreadable_pool_uuid_is_never_a_green_no():
+    unread = {"ok": False, "error": "could not read the pool uuid from xapi"}
+    p = pool(xostor_nbd=fact(raw()), pool_uuid=unread)
+
+    def check(pattern):
+        return checks.xostor_nbd_backups(
+            p, reader([job("j1", pattern, settings=NBD_ON)], [sched("s1", "j1")]))
+
+    line = check({"$pool": {"__or": [POOL]}})
+    assert line.status == result.FLAG and "Maybe, 1 Job(s)" in line.text
+    # what does not depend on the pool is still settled
+    assert check({"$pool": {"__or": [POOL]}, "power_state": "Nonesuch"}).status == result.OK

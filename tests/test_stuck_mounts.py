@@ -14,6 +14,11 @@ synthetic and are meant to be reviewed by reading. They are modelled on the real
 open_shroot under vfs_statx.
 """
 
+import threading
+import time
+
+import pytest
+
 import checks
 import collector
 import config
@@ -155,9 +160,11 @@ def watch(monkeypatch, scans, cmdline="df -hP"):
     monkeypatch.setattr(collector, "_uptime", lambda: clock.now)
     monkeypatch.setattr(collector, "_d_state_procs", scan)
     if isinstance(cmdline, dict):
-        monkeypatch.setattr(collector, "_proc_cmdline", lambda pid: cmdline.get(pid, ""))
+        monkeypatch.setattr(collector, "_proc_cmdlines",
+                            lambda pids: dict((pid, cmdline.get(pid, "")) for pid in pids))
     else:
-        monkeypatch.setattr(collector, "_proc_cmdline", lambda pid: cmdline)
+        monkeypatch.setattr(collector, "_proc_cmdlines",
+                            lambda pids: dict((pid, cmdline) for pid in pids))
     monkeypatch.setattr(collector, "read_file", lambda path, limit=None: "")
     monkeypatch.setattr("time.sleep", clock.sleep)
     return collector.collect_stuck_processes(SPEC), clock
@@ -211,6 +218,96 @@ def test_nothing_old_enough_in_d_costs_no_wall_clock_at_all(monkeypatch):
     out, clock = watch(monkeypatch, [{99: d_proc(3, cpu=1)}])
     assert out["value"]["total"] == 0
     assert clock.slept == []
+
+
+class WedgedProc(object):
+    """/proc on a host with `count` processes in D whose io, stack and cmdline block, the
+    way those of a process exec'ing off a dead mount do. stat always answers."""
+
+    def __init__(self, monkeypatch, count, deadline=None):
+        self.release = threading.Event()
+        self.blocked = []
+        self.pids = list(range(1, count + 1))
+        monkeypatch.setattr(collector, "DEADLINE", [deadline])
+        monkeypatch.setattr(collector, "PENDING_READS", {})
+        monkeypatch.setattr(collector, "ABANDONED", [])
+        monkeypatch.setattr(collector, "_proc_pids", lambda: self.pids)
+        monkeypatch.setattr(collector, "_clock_ticks", lambda: 100.0)
+        monkeypatch.setattr(collector, "read_file", self.read)
+        real = collector.read_bounded
+        monkeypatch.setattr(collector, "read_bounded",
+                            lambda paths, timeout=0.2: real(paths, timeout))
+
+    def read(self, path, limit=None):
+        if path == "/proc/uptime":
+            return "999999.0 0.0"
+        if path.endswith("/stat"):
+            # state D, flags 0, utime 3, stime 4, starttime 100
+            return "7 (mount.cifs) D 1 1 1 0 -1 0 0 0 0 0 3 4 0 0 20 0 1 0 100 0 0"
+        self.blocked.append(path)
+        self.release.wait(20)
+        return "rchar: 9\n"
+
+
+WEDGED_SPEC = {"recheck_delay": 0, "samples": 3, "min_age": 0, "max_lines": 25}
+
+
+def test_many_wedged_processes_cost_one_wait_not_one_each(monkeypatch):
+    """At 2s a read, one after another, 60 of them spent the whole run budget here, and
+    the mounts, the pool and the patches were never asked about."""
+    proc = WedgedProc(monkeypatch, 100)
+    try:
+        started = time.time()
+        out = collector.collect_stuck_processes(WEDGED_SPEC)
+        assert time.time() - started < 5         # 3 waits of 0.2s; in turn it was 100s
+        assert out["value"]["total"] == 100 and len(out["value"]["rows"]) == 25
+        assert out["value"]["rows"][0]["comm"] == "mount.cifs"
+        # three looks, and still one blocked thread per io; stacks only for the rows sent
+        kinds = [path.rsplit("/", 1)[1] for path in proc.blocked]
+        assert (kinds.count("io"), kinds.count("cmdline"), kinds.count("stack")) == (
+            100, 100, 25)
+    finally:
+        proc.release.set()
+
+
+def test_a_read_that_comes_back_to_life_is_progress(monkeypatch):
+    """Blocked at the first look, answered by the second: it got somewhere, so it is not
+    stuck - remembering only that it once did not answer would call it so."""
+    proc = WedgedProc(monkeypatch, 1)
+
+    def wake(_seconds):
+        proc.release.set()
+        for worker in list(collector.PENDING_READS.values()):
+            worker.join(5)
+    monkeypatch.setattr("time.sleep", wake)
+    out = collector.collect_stuck_processes(WEDGED_SPEC)
+    assert out["value"]["total"] == 0
+
+
+@pytest.mark.parametrize("looks, stuck", [
+    (["rchar: 1", collector.IO_BLOCKED, collector.IO_BLOCKED], True),
+    (["rchar: 1", None, None], True),                   # not read: says nothing
+    (["rchar: 1", collector.IO_BLOCKED, "rchar: 1"], True),
+    (["rchar: 1", None, "rchar: 2"], False),            # compared with the last reading
+    ([None, "rchar: 1", "rchar: 1"], True),
+    ([None, "rchar: 1", "rchar: 2"], False),
+    ([None, collector.IO_BLOCKED, "rchar: 1"], False),
+    ([collector.IO_BLOCKED, None, None], True),
+    ([collector.IO_BLOCKED, None, "rchar: 1"], False),  # blocked, then it moved
+])
+def test_an_io_that_could_not_be_read_is_not_progress(monkeypatch, looks, stuck):
+    """Dropping a process because its io was not read printed a green None over a wedge."""
+    out, _clock = watch(monkeypatch, [{7: d_proc(3000, cpu=5, io=io)} for io in looks])
+    assert out["value"]["total"] == (1 if stuck else 0)
+
+
+def test_a_budget_that_runs_out_while_watching_is_never_a_green_none(monkeypatch):
+    proc = WedgedProc(monkeypatch, 3, deadline=collector._mono() + 60)
+    proc.release.set()                           # everything answers; only time is short
+    monkeypatch.setattr("time.sleep", lambda _s: collector.DEADLINE.__setitem__(
+        0, collector._mono()))
+    out = collector.collect_stuck_processes(WEDGED_SPEC)
+    assert out == collector.err("not finished - the run budget was used up")
 
 
 def test_the_scripts_own_parked_probes_are_counted_as_its_own(monkeypatch):
@@ -556,8 +653,8 @@ def test_the_collector_counts_userspace_before_it_caps(monkeypatch):
     monkeypatch.setattr(collector, "_proc_pids", lambda: list(range(1, 31)))
     monkeypatch.setattr(collector, "_d_state_procs",
                         lambda pids=None: dict((n, (100, 0, "")) for n in range(1, 31)))
-    monkeypatch.setattr(collector, "_proc_cmdline",
-                        lambda pid: "cmd %d" % pid if pid % 2 else "")
+    monkeypatch.setattr(collector, "_proc_cmdlines", lambda pids: dict(
+        (pid, "cmd %d" % pid if pid % 2 else "") for pid in pids))
     monkeypatch.setattr(collector, "read_file",
                         lambda path: "999999.0 0.0" if path == "/proc/uptime" else "")
 

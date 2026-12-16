@@ -115,7 +115,7 @@ class Pool(object):
             if self.payload.get("ok") is False and self.payload.get("error"):
                 # the whole pool collection failed: every pool fact carries its reason
                 return result.Fact(False, error=self.payload["error"])
-            return result.Fact(False, error="not collected")
+            return result.Fact(False, error=self.error or "not collected")
         return result.wrap(self.payload, key)
 
     def networks(self):

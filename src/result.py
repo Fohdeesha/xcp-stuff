@@ -22,6 +22,7 @@ one line uses it: Hypervisor Version, which is the identity anchor of a host blo
 """
 
 import traceback
+from typing import Any
 
 import colors
 
@@ -132,7 +133,7 @@ class Fact(object):
 
     def __init__(self, ok_, value=None, error=None):
         self.ok = ok_
-        self.value = value
+        self.value = value  # type: Any        # whatever JSON the collector sent
         self.error = error
 
     def __repr__(self):

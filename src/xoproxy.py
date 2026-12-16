@@ -28,9 +28,11 @@ Called from the XOA section's worker thread: nothing here prints, and every comm
 through transport.run_local_cmd.
 """
 
+import http.client
 import json
 import re
 import ssl
+import xml.parsers.expat
 import xmlrpc.client
 
 import colors
@@ -44,6 +46,10 @@ from result import FLAG, OK, UNKNOWN, Line, ok, unknown
 KEY = "XO Proxies"
 
 _HTTP_MARK = "<<<HEALTH-HTTP-CODE>>>"
+
+# what xmlrpc.client lets through when the far end is not XAPI - a web page on a 200, a
+# port that does not speak HTTP. Neither is an OSError, a ValueError or an xmlrpc Error.
+_NOT_XAPI = (xml.parsers.expat.ExpatError, http.client.HTTPException)
 
 
 # --------------------------------------------------------------------------------------
@@ -124,7 +130,9 @@ class _Transport(xmlrpc.client.SafeTransport):
         self._timeout = timeout
         self._secure = secure
 
-    def make_connection(self, host):
+    # plain http when not secure: the base class only ever uses the connection as an
+    # HTTPConnection, whatever its declared return type says
+    def make_connection(self, host):  # pyright: ignore[reportIncompatibleMethodOverride]
         if self._secure:
             conn = xmlrpc.client.SafeTransport.make_connection(self, host)
         else:
@@ -191,12 +199,15 @@ def _xapi_lookup(record, vm_uuids, timeout=None):
             finally:
                 try:
                     server.session.logout(session)
-                except (OSError, xmlrpc.client.Error, ValueError):
+                except (OSError, xmlrpc.client.Error, ValueError) + _NOT_XAPI:
                     pass
         except _Failure as exc:
             raise XapiError("XAPI answered %s" % exc)
         except (OSError, xmlrpc.client.Error, ValueError) as exc:
+            # before _NOT_XAPI: a dropped connection (RemoteDisconnected) is both
             raise XapiError(_short(exc))
+        except _NOT_XAPI as exc:
+            raise XapiError("no usable XAPI answer (%s)" % _short(exc))
     raise XapiError("its host and the master it named both answered HOST_IS_SLAVE")
 
 
@@ -261,7 +272,11 @@ def call_proxy(host, token, method, timeout=None):
 
     curl reads its whole request from stdin (-K -), so the token is never in an argv a
     `ps` could show. `rotated` is True when the proxy sent a new authenticationToken
-    back, which XO would have saved and this does not."""
+    back, which XO would have saved and this does not.
+
+    Always direct, whatever https_proxy says: XO calls its proxies with an agent that
+    never reads those variables. Going through one could also fail where XO does not, and
+    puts its own CONNECT reply ahead of the headers `-D -` prints."""
     if timeout is None:
         timeout = config.XO_PROXY_TIMEOUT
     body = json.dumps({"jsonrpc": "2.0", "id": 0, "method": method})
@@ -272,7 +287,7 @@ def call_proxy(host, token, method, timeout=None):
         "data = " + _curl_quoted(body),
     ]) + "\n"
     rc, out, err = transport.run_local_cmd(
-        ["curl", "-sS", "-k", "-X", "POST", "--connect-timeout", "5",
+        ["curl", "-sS", "-k", "--noproxy", "*", "-X", "POST", "--connect-timeout", "5",
          "--max-time", str(timeout), "-D", "-", "-w", "\n" + _HTTP_MARK + "%{http_code}",
          "-K", "-"],
         timeout=timeout + 5, stdin_text=request)

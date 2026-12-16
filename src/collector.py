@@ -41,7 +41,7 @@ DEFAULT_CMD_TIMEOUT = 60
 # Whole-run budget. Every command's timeout is clamped to what is left of it, so a host
 # whose xapi is wedged answers with a partial document full of explicit errors instead of
 # hanging until the transport gives up and the report loses the host entirely.
-DEADLINE = [None]
+DEADLINE = [None]  # type: list
 
 # Where a host's time actually went. Every command run on a host goes through run() or
 # grep_scan(), so this is complete by construction rather than by remembering to
@@ -186,10 +186,11 @@ def _decode(b):
 
 
 # Every child running right now, so a SIGTERM to the collector can take them with it: each
-# is in its own session (setsid), so nothing else would. A dict used as a set, guarded by
-# its lock - run() threads and the signal handler both touch it.
+# is in its own session (setsid), so nothing else would. A dict used as a set, and without
+# a lock on purpose: the handler runs ON the main thread, so one that thread was holding
+# when the signal came would never be released (an RLock is no better on 2.7, where it is
+# Python code a signal can land inside). Each use is one dict operation, atomic as it is.
 LIVE = {}
-LIVE_LOCK = threading.Lock()
 
 
 def _popen(argv, stdout=subprocess.PIPE):
@@ -216,8 +217,7 @@ def _popen(argv, stdout=subprocess.PIPE):
             # 3.6 under LANG=C encodes with the ascii filesystem codec and raises too
             argv = [a.encode("utf-8") if isinstance(a, _TEXT) else a for a in argv]
         proc = subprocess.Popen(argv, **kwargs)
-        with LIVE_LOCK:
-            LIVE[proc.pid] = proc
+        LIVE[proc.pid] = proc
         return proc, devnull
     except Exception:
         devnull.close()
@@ -225,8 +225,7 @@ def _popen(argv, stdout=subprocess.PIPE):
 
 
 def _forget(proc):
-    with LIVE_LOCK:
-        LIVE.pop(proc.pid, None)
+    LIVE.pop(proc.pid, None)
 
 
 def _kill(proc):
@@ -246,9 +245,7 @@ def _kill(proc):
 
 def kill_live_children():
     """Every running child's group, SIGKILLed - for the SIGTERM/SIGHUP handler."""
-    with LIVE_LOCK:
-        procs = list(LIVE.values())
-    for proc in procs:
+    for proc in list(LIVE.values()):
         _kill(proc)
 
 
@@ -380,30 +377,64 @@ def xe(args, timeout=DEFAULT_CMD_TIMEOUT, canary=True):
     return r
 
 
-def read_bounded(path, timeout=2.0, limit=None):
-    """read_file on a thread given up after `timeout`: (text or None, answered).
+# Reads that had not answered when read_bounded() stopped waiting: path -> its thread.
+PENDING_READS = {}
+
+
+def read_bounded(paths, timeout=2.0):
+    """read_file on every path at once, each on its own thread: {path: (text or None,
+    answered)}, after `timeout` seconds - for ALL of them - or what the run budget has left.
 
     For the /proc files of a process in D state that take THAT process's locks - io and
     stack take its cred_guard_mutex, which execve holds while it opens the binary, and
     cmdline takes its mmap_sem (linux 4.19 fs/proc/base.c) - so a process exec'ing off a
     dead mount blocks a plain read of them, with no timeout, on the very host this is
-    diagnosing. A read that does not answer is left behind on its daemon thread.
+    diagnosing. Together rather than in turn, because such a host has them by the dozen,
+    and at 2s apiece they used up the whole run before the mounts were looked at.
+
+    A read that does not answer is left behind on its daemon thread. Asked for again while
+    it is still blocked, it is simply still unanswered: no second thread, and no wait. One
+    that has answered since is read afresh, so the caller sees that it moved.
+
+    `answered` is None for a read that was never made - no budget left, or no thread to be
+    had - which says nothing about the process, where False says it is blocked.
     """
-    box = {}
+    out = dict((path, (None, None)) for path in paths)  # type: dict
+    timeout = _clamp(timeout)
+    if timeout is None or not out:
+        return out
+    box, workers = {}, {}
 
-    def reader():
-        box["text"] = read_file(path) if limit is None else read_file(path, limit)
+    def reader(path):
+        box[path] = read_file(path)
 
-    worker = threading.Thread(target=reader)
-    worker.daemon = True
-    CURRENT[0] = "read " + path
-    worker.start()
-    worker.join(timeout)
-    CURRENT[0] = ""
-    if worker.is_alive():
-        ABANDONED.append("read " + path)
-        return None, False
-    return box.get("text"), True
+    CURRENT[0] = "read " + min(out) + (" and %d more" % (len(out) - 1) if len(out) > 1 else "")
+    try:
+        for path in out:
+            if path in PENDING_READS:
+                if PENDING_READS[path].is_alive():
+                    out[path] = (None, False)
+                    continue
+                del PENDING_READS[path]
+            worker = threading.Thread(target=reader, args=(path,))
+            worker.daemon = True
+            try:
+                worker.start()
+            except (RuntimeError, threading.ThreadError):
+                continue            # no thread to be had; 2.7's is no RuntimeError
+            workers[path] = worker
+        deadline = _mono() + timeout
+        for path, worker in workers.items():
+            worker.join(max(0.0, deadline - _mono()))
+            if worker.is_alive():
+                out[path] = (None, False)
+                PENDING_READS[path] = worker
+                ABANDONED.append("read " + path)
+            else:
+                out[path] = (box.get(path), True)
+    finally:
+        CURRENT[0] = ""
+    return out
 
 
 def read_file(path, limit=None):
@@ -839,8 +870,12 @@ def _uptime():
         return None
 
 
-def _proc_io(pid):
-    """/proc/PID/io as it stands, or "" - the byte and syscall counters, unparsed.
+# What _proc_io gives for an io that is blocked. One that was never read is None.
+IO_BLOCKED = "(io not readable)"
+
+
+def _proc_io(pids):
+    """{pid: /proc/PID/io as it stands, or ""} - the byte and syscall counters, unparsed.
 
     Compared verbatim against a later reading, so there is nothing to parse: every counter
     in it only ever grows, and it grows only when the process gets somewhere. It is the
@@ -850,15 +885,33 @@ def _proc_io(pid):
     "" when the kernel was built without CONFIG_TASK_IO_ACCOUNTING, which is not an error:
     it then contributes no evidence in either direction and the CPU figure decides alone.
 
-    Read on a bounded thread: io takes the process's cred_guard_mutex, which a process
-    exec'ing off a dead mount holds. One that does not answer reads as a fixed text, so
-    two samples of it compare equal and the CPU figure decides - and a process whose io
-    cannot be read is itself evidence of where it is stuck.
+    Read on bounded threads: io takes the process's cred_guard_mutex, which a process
+    exec'ing off a dead mount holds. One that does not answer is IO_BLOCKED, and the CPU
+    figure decides (see _still_stuck) - and a process whose io cannot be read is itself
+    evidence of where it is stuck.
     """
-    text, answered = read_bounded("/proc/%d/io" % pid)
-    if not answered:
-        return "(io not readable)"
-    return text or ""
+    reads = read_bounded(["/proc/%d/io" % pid for pid in pids])
+    found = {}
+    for pid in pids:
+        text, answered = reads["/proc/%d/io" % pid]
+        found[pid] = (text or "") if answered else None if answered is None else IO_BLOCKED
+    return found
+
+
+def _still_stuck(before, now):
+    """What to compare the next look with, or None if the process got somewhere between
+    these two (starttime, cpu_ticks, io) - or is gone, or no longer in D.
+
+    An io not read this time is no evidence that it moved: dropping the process for it
+    would print a green None over a wedge. The last reading is kept for the next look. One
+    that was blocked and has now answered did move; one never read before says nothing."""
+    if now is None or now[:2] != before[:2]:
+        return None
+    if now[2] is None or now[2] == IO_BLOCKED:
+        return before if before[2] is not None else now
+    if before[2] is None or before[2] == now[2]:
+        return now
+    return None
 
 
 # PF_KTHREAD from include/linux/sched.h (4.19): the kernel's own word on what a kernel
@@ -892,12 +945,12 @@ def _d_state_procs(pids=None):
     /proc/PID/stat is served out of kernel memory without taking the process's locks, so
     the scan itself cannot block on the very mount being investigated - which is the whole
     reason this is the primary signal rather than stat()ing mount points and seeing what
-    hangs. io is the exception, and is read on a bounded thread (see _proc_io).
+    hangs. io is the exception, and is read on bounded threads (see _proc_io).
 
-    The value carries the identity AND the progress evidence, so two samples compare with
-    a single ==: the same process (starttime pins it - a pid freed and reused in between
-    is a different process and must not inherit the first one's history), which has not
-    consumed a tick of CPU or completed a byte of I/O since the last look.
+    The value carries the identity AND the progress evidence, which _still_stuck compares
+    between two samples: the same process (starttime pins it - a pid freed and reused in
+    between is a different process and must not inherit the first one's history), which
+    has not consumed a tick of CPU or completed a byte of I/O since the last look.
 
     `pids` narrows the scan to a set already under suspicion, which is all the later
     samples need and saves re-reading every process on the host.
@@ -913,22 +966,23 @@ def _d_state_procs(pids=None):
             continue                      # exited between listdir and open: not an error
         state, starttime, cpu = parse_proc_stat(text)
         if state == "D" and starttime is not None:
-            found[pid] = (starttime, cpu, _proc_io(pid))
-    return found
+            found[pid] = (starttime, cpu)
+    io = _proc_io(sorted(found))
+    return dict((pid, seen + (io[pid],)) for pid, seen in found.items())
 
 
-def _proc_cmdline(pid):
-    """The command line, or "" when it is empty or could not be read.
+def _proc_cmdlines(pids):
+    """{pid: its command line, or "" when it is empty or could not be read}.
 
     NUL-separated, and deliberately not /proc/PID/cmdline's neighbours cwd/exe/root: those
     are symlinks INTO the filesystem, so resolving one belonging to a process stuck on a
     dead mount blocks this collector in exactly the way it is here to detect. cmdline
-    itself takes the process's mmap_sem, so it is read on a bounded thread too.
+    itself takes the process's mmap_sem, so it is read on bounded threads too.
     """
-    raw, _answered = read_bounded("/proc/%d/cmdline" % pid)
-    if not raw:
-        return ""
-    return " ".join(part for part in raw.split("\0") if part).strip()
+    reads = read_bounded(["/proc/%d/cmdline" % pid for pid in pids])
+    return dict((pid, " ".join(
+        part for part in (reads["/proc/%d/cmdline" % pid][0] or "").split("\0")
+        if part).strip()) for pid in pids)
 
 
 # argv prefixes of the commands this collector runs that can be left parked in D state by
@@ -1023,23 +1077,25 @@ def collect_stuck_processes(spec):
         again = _d_state_procs(sorted(watching))
         if again is None:
             return err("could not read /proc")
-        # one == over the whole tuple: still in D, still the same process, and not a tick
-        # of CPU or a byte of I/O since the last sample
-        watching = dict((pid, seen) for pid, seen in watching.items()
-                        if again.get(pid) == seen)
+        if _clamp(delay or 1) is None:
+            # that look read no io at all, and the rest of the window cannot be watched
+            return err("not finished - the run budget was used up")
+        # still in D, still the same process, and not a tick of CPU or a byte of I/O since
+        # the last sample
+        kept = dict((pid, _still_stuck(seen, again.get(pid)))
+                    for pid, seen in watching.items())
+        watching = dict((pid, seen) for pid, seen in kept.items() if seen is not None)
 
     now = _uptime()
     if now is None:
         return err("could not read /proc/uptime")
 
     rows = []
+    cmdlines = _proc_cmdlines(sorted(watching))
     for pid, seen in watching.items():
-        # stack takes the process's cred_guard_mutex, so bounded like io and cmdline
-        stack, _answered = read_bounded("/proc/%d/stack" % pid)
-        stack = stack or ""
         stat = read_file("/proc/%d/stat" % pid) or ""
         flags = proc_flags(stat)
-        cmd = _proc_cmdline(pid)[:120]
+        cmd = cmdlines[pid][:120]
         rows.append({
             "pid": pid,
             "age": int(now - (seen[0] / ticks)),
@@ -1049,10 +1105,16 @@ def collect_stuck_processes(spec):
             # empty-cmdline reading, saying which it used
             "kernel": (bool(flags & PF_KTHREAD) if flags is not None else None),
             "own": _own_command(cmd),
-            "module": fs_module_of(stack),
-            "frame": (stack.splitlines() or [""])[0].strip()[:120],
         })
     rows.sort(key=lambda row: row["age"], reverse=True)
+    shown = rows[:cap] if cap else rows
+    # stack takes the process's cred_guard_mutex, so bounded like io and cmdline - and read
+    # only for the rows that are sent
+    stacks = read_bounded(["/proc/%d/stack" % row["pid"] for row in shown])
+    for row in shown:
+        stack = stacks["/proc/%d/stack" % row["pid"]][0] or ""
+        row["module"] = fs_module_of(stack)
+        row["frame"] = (stack.splitlines() or [""])[0].strip()[:120]
     # counted here, over ALL of them, because the cap below is what the report sees: a
     # tally taken from the sample would be printed as if it described the whole, and on
     # the host this was built for that is 24 of 25 shown being reported as 24 of 589
@@ -1064,7 +1126,7 @@ def collect_stuck_processes(spec):
                  # they really are stuck, and they really were left by this tool
                  "own_probes": len([row for row in rows if row["own"]]),
                  "watched": int(watched),
-                 "rows": rows[:cap] if cap else rows})
+                 "rows": shown})
 
 
 def collect_network_mounts(spec):
@@ -1615,7 +1677,7 @@ def _url_quote(text):
     table keyed by byte strings, so a non-ASCII unicode argument raises KeyError (measured
     on 8.3's python2): it gets UTF-8 bytes, which is what the URL means anyway."""
     try:
-        from urllib import quote              # 2.7
+        from urllib import quote  # 2.7  # pyright: ignore[reportAttributeAccessIssue]
     except ImportError:
         from urllib.parse import quote        # 3
     if sys.version_info[0] < 3 and isinstance(text, _TEXT):
@@ -2212,6 +2274,7 @@ def grep_scan(path, phrases, timeout=180, ignore=None):
     lowered = [p.lower() for p in phrases]
     last = {}
     try:
+        assert proc.stdout is not None        # _popen pipes it by default
         for raw in proc.stdout:
             line = _decode(raw)
             sep = line.find(":")

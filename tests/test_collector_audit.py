@@ -5,7 +5,11 @@ Pure enough to run off-host: every command and file the collector would touch is
 """
 
 import os
+import signal
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
@@ -209,6 +213,8 @@ def test_own_commands_are_recognised_by_their_exact_argv(cmd, ours):
 
 
 def test_read_bounded_gives_up_on_a_read_that_never_returns(monkeypatch):
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    monkeypatch.setattr(collector, "PENDING_READS", {})
     release = threading.Event()
 
     def stuck(path, limit=None):
@@ -216,14 +222,94 @@ def test_read_bounded_gives_up_on_a_read_that_never_returns(monkeypatch):
         return "late"
     monkeypatch.setattr(collector, "read_file", stuck)
     try:
-        assert collector.read_bounded("/proc/1/io", timeout=0.1) == (None, False)
+        assert collector.read_bounded(["/proc/1/io"], timeout=0.1) == {
+            "/proc/1/io": (None, False)}
     finally:
         release.set()
 
 
 def test_read_bounded_returns_what_answered(monkeypatch):
     monkeypatch.setattr(collector, "read_file", lambda path, limit=None: "rchar: 1\n")
-    assert collector.read_bounded("/proc/1/io") == ("rchar: 1\n", True)
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    assert collector.read_bounded(["/proc/1/io", "/proc/2/io"]) == {
+        "/proc/1/io": ("rchar: 1\n", True), "/proc/2/io": ("rchar: 1\n", True)}
+
+
+def test_read_bounded_does_not_outlast_the_run_budget(monkeypatch):
+    """Nothing is even opened once the budget is gone: the threads would only pile up."""
+    opened = []
+    monkeypatch.setattr(collector, "read_file", lambda path, limit=None: opened.append(path))
+    monkeypatch.setattr(collector, "DEADLINE", [collector._mono() - 1])
+    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, None)}
+    assert opened == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError, type("error", (Exception,), {})])
+def test_read_bounded_survives_having_no_thread_to_read_on(monkeypatch, error):
+    """2.7's thread.error is a plain Exception, which threading names ThreadError."""
+    def start(self):
+        raise error("can't start new thread")
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    monkeypatch.setattr(threading, "ThreadError", error)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, None)}
+    assert collector.CURRENT == [""]
+
+
+SIGNALLED_MID_UPDATE = """
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import collector
+
+class Live(dict):
+    def hit(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(1000):
+            pass                        # the handler runs in here
+    def __setitem__(self, pid, proc):
+        dict.__setitem__(self, pid, proc)
+        sys.stdout.write("%d " % pid)
+        sys.stdout.flush()
+        if sys.argv[2] == "start":
+            self.hit()
+    def pop(self, *args):
+        self.hit()
+        return dict.pop(self, *args)
+
+collector.LIVE = Live()
+signal.signal(signal.SIGTERM, collector._on_signal)
+collector.run(["sleep", "30"] if sys.argv[2] == "start" else ["true"], timeout=20)
+"""
+
+
+def _gone(pid, within=3.0):
+    """Exited, or killed and only waiting to be reaped."""
+    deadline = time.time() + within
+    while time.time() < deadline:
+        try:
+            with open("/proc/%d/stat" % pid) as fh:
+                if fh.read().rpartition(")")[2].split()[0] == "Z":
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@pytest.mark.parametrize("when", ["start", "finish"])
+def test_a_signal_while_a_child_is_being_registered_does_not_hang(when):
+    """A real SIGTERM, in a real interpreter, at the instant LIVE is being changed. With a
+    lock round that change the handler waited for its own thread, for good, and the child
+    it was there to kill ran on."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", SIGNALLED_MID_UPDATE, os.path.dirname(collector.__file__),
+         when], stdout=subprocess.PIPE)
+    try:
+        out, _ = proc.communicate(timeout=10)
+    finally:
+        proc.kill()
+    assert proc.returncode == 128 + signal.SIGTERM
+    assert _gone(int(out))
 
 
 def test_kill_live_children_signals_every_registered_child(monkeypatch):

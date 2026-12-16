@@ -118,7 +118,7 @@ class Report(object):
         self._section_mark = self._written
         if not self.json_mode:
             return
-        section = {"kind": kind}
+        section = {"kind": kind}  # type: dict
         if host is not None:
             section["name"] = host.name
             section["address"] = host.address
@@ -238,7 +238,7 @@ class Report(object):
         that diffing one against another says something. A consumer that wants to know
         when it read this knows that better than the script does.
         """
-        doc = {"script_version": config.SCRIPT_VERSION}
+        doc = {"script_version": config.SCRIPT_VERSION}  # type: dict
         doc.update(self.meta)
         hosts = []
         buckets = {}

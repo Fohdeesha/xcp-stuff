@@ -308,6 +308,11 @@ def import_time_sibling_refs(tree, siblings):
     return found
 
 
+def _line_indexes(node):
+    """The 0-based indexes of every source line a parsed node spans."""
+    return range(node.lineno - 1, node.end_lineno or node.lineno)
+
+
 def split_module(source, siblings):
     """(stdlib import lines, body without its own docstring or sibling imports)."""
     tree = ast.parse(source)
@@ -317,7 +322,7 @@ def split_module(source, siblings):
 
     body = list(tree.body)
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
-        for i in range(body[0].lineno - 1, body[0].end_lineno):
+        for i in _line_indexes(body[0]):
             drop.add(i)
         body = body[1:]
 
@@ -325,7 +330,7 @@ def split_module(source, siblings):
         # a module's own `if __name__ == "__main__":` block: the stitched file gets one
         # of its own at the very end, after the aliases exist
         if isinstance(node, ast.If) and ast.dump(node.test).find("__main__") >= 0:
-            for i in range(node.lineno - 1, node.end_lineno):
+            for i in _line_indexes(node):
                 drop.add(i)
             continue
         if isinstance(node, ast.Import):
@@ -336,17 +341,17 @@ def split_module(source, siblings):
                 keep.append("import %s%s" % (alias.name,
                                              " as %s" % alias.asname if alias.asname else ""))
             stdlib_imports.extend(keep)
-            for i in range(node.lineno - 1, node.end_lineno):
+            for i in _line_indexes(node):
                 drop.add(i)
         elif isinstance(node, ast.ImportFrom):
             if node.module in siblings:
-                for i in range(node.lineno - 1, node.end_lineno):
+                for i in _line_indexes(node):
                     drop.add(i)
             else:
                 names = ", ".join(a.name + (" as %s" % a.asname if a.asname else "")
                                   for a in node.names)
                 stdlib_imports.append("from %s import %s" % (node.module, names))
-                for i in range(node.lineno - 1, node.end_lineno):
+                for i in _line_indexes(node):
                     drop.add(i)
 
     kept = [line for i, line in enumerate(lines) if i not in drop]

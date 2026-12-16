@@ -2166,7 +2166,8 @@ def xostor_qcow2(pool):
 
 
 def _network_line(pool, key, label, other_config_key):
-    """Shared body of the Migration Network / Backup Network lines."""
+    """Shared body of the Migration Network / Backup Network lines: (line, None) when that
+    settles it, (None, the network) when the caller has more to say."""
     oc = pool.fact("other_config")
     if not oc.ok:
         return unknown(label, "Unknown (could not read pool other-config)"), None
@@ -2209,7 +2210,7 @@ def backup_network(pool, run_env, pinger, routes=None):
     costs nothing more than it did.
     """
     line, net = _network_line(pool, "backup", "Backup Network", "xo:backupNetwork")
-    if line is not None:
+    if net is None:
         return line
 
     if run_env == "host":
