@@ -28,9 +28,11 @@ Called from the XOA section's worker thread: nothing here prints, and every comm
 through transport.run_local_cmd.
 """
 
+import http.client
 import json
 import re
 import ssl
+import xml.parsers.expat
 import xmlrpc.client
 
 import colors
@@ -44,6 +46,10 @@ from result import FLAG, OK, UNKNOWN, Line, ok, unknown
 KEY = "XO Proxies"
 
 _HTTP_MARK = "<<<HEALTH-HTTP-CODE>>>"
+
+# what xmlrpc.client lets through when the far end is not XAPI - a web page on a 200, a
+# port that does not speak HTTP. Neither is an OSError, a ValueError or an xmlrpc Error.
+_NOT_XAPI = (xml.parsers.expat.ExpatError, http.client.HTTPException)
 
 
 # --------------------------------------------------------------------------------------
@@ -193,12 +199,15 @@ def _xapi_lookup(record, vm_uuids, timeout=None):
             finally:
                 try:
                     server.session.logout(session)
-                except (OSError, xmlrpc.client.Error, ValueError):
+                except (OSError, xmlrpc.client.Error, ValueError) + _NOT_XAPI:
                     pass
         except _Failure as exc:
             raise XapiError("XAPI answered %s" % exc)
         except (OSError, xmlrpc.client.Error, ValueError) as exc:
+            # before _NOT_XAPI: a dropped connection (RemoteDisconnected) is both
             raise XapiError(_short(exc))
+        except _NOT_XAPI as exc:
+            raise XapiError("no usable XAPI answer (%s)" % _short(exc))
     raise XapiError("its host and the master it named both answered HOST_IS_SLAVE")
 
 

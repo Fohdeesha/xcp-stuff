@@ -8,9 +8,12 @@ have missed. Everything else here (errors, an address-less proxy found through X
 built from xo-server's code, not measured.
 """
 
+import http.client
 import json
 import shutil
 import socket
+import threading
+import xml.parsers.expat
 
 import pytest
 
@@ -450,6 +453,86 @@ def test_a_refused_login_is_a_named_pool_error_without_the_password(monkeypatch)
     found, errors = xoproxy.find_vms([VM])
     assert found == {}
     assert errors == ["A: XAPI refused XO's login for it"]
+
+
+@pytest.fixture
+def not_xapi():
+    """serve(reply) -> 'http://127.0.0.1:port', answering every request with those bytes."""
+    listeners = []
+
+    def serve(reply):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        listeners.append(listener)
+
+        def loop():
+            while True:
+                try:
+                    conn, _addr = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    handle = conn.makefile("rb")
+                    length = 0
+                    for line in iter(handle.readline, b"\r\n"):
+                        if not line:
+                            break
+                        if line.lower().startswith(b"content-length:"):
+                            length = int(line.split(b":")[1])
+                    handle.read(length)
+                    handle.close()
+                    conn.sendall(reply)
+        threading.Thread(target=loop, daemon=True).start()
+        return "http://127.0.0.1:%d" % listener.getsockname()[1]
+    yield serve
+    for listener in listeners:
+        listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+
+
+WEB_PAGE = b"<html><head><meta></head><body>Sign in</body></html>"
+NOT_XAPI = [
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s"
+    % (len(WEB_PAGE), WEB_PAGE),                                    # ExpatError
+    b"SSH-2.0-OpenSSH_9.2\r\n",                                     # BadStatusLine
+]
+
+
+@pytest.mark.parametrize("reply", NOT_XAPI)
+def test_a_pool_that_is_not_xapi_is_a_named_error(monkeypatch, not_xapi, reply):
+    row = server_row("Odd", not_xapi(reply))
+    monkeypatch.setattr(xodb, "enabled_servers", lambda: [row])
+    found, errors = xoproxy.find_vms([VM])
+    assert found == {} and len(errors) == 1
+    assert errors[0].startswith("Odd: no usable XAPI answer (") and "pw" not in errors[0]
+
+
+def test_a_pool_that_is_not_xapi_does_not_cost_the_other_proxies(monkeypatch, not_xapi):
+    row = server_row("Odd", not_xapi(NOT_XAPI[0]))
+    monkeypatch.setattr(xodb, "enabled_servers", lambda: [row])
+    monkeypatch.setattr(transport, "run_local_cmd", FakeCurl(
+        {"10.0.0.1": (0, curl_out(UP_TO_DATE_BODY), "")}))
+    rows = xoproxy.check_proxies([
+        {"id": "a", "name": "a", "address": "10.0.0.1", "authenticationToken": TOKEN},
+        vm_record()])
+    assert [r["status"] for r in rows] == [OK, UNKNOWN]
+    assert "could not read Odd" in rows[1]["text"]
+
+
+@pytest.mark.parametrize("exc", [
+    xml.parsers.expat.ExpatError("mismatched tag"), http.client.BadStatusLine("junk")])
+def test_a_logout_that_goes_wrong_keeps_what_was_read(monkeypatch, exc):
+    class BadLogout(FakeXapi):
+        def answer(self, spec, method, args):
+            if method == "session.logout":
+                raise exc
+            return FakeXapi.answer(self, spec, method, args)
+    monkeypatch.setattr(xoproxy.xmlrpc.client, "ServerProxy",
+                        BadLogout({"https://10.0.0.1/": {"vms": [VM]}}))
+    monkeypatch.setattr(xodb, "enabled_servers", lambda: [server_row("Lab", "10.0.0.1")])
+    found, errors = xoproxy.find_vms([VM])
+    assert list(found) == [VM] and errors == []
 
 
 def test_a_pool_that_does_not_answer_is_a_named_error(monkeypatch):
