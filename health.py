@@ -2392,10 +2392,15 @@ def _job_has_vm(vms, vm):
         return False
     pattern = dict(vms)
     pattern["type"] = "VM"
+    # pool uuid not read: the rest of the pattern can still rule the VM out, but not in
+    pool_unread = "$pool" in pattern and not vm["$pool"]
+    if pool_unread:
+        del pattern["$pool"]
     try:
-        return xo_value_match(pattern, vm)
+        hit = xo_value_match(pattern, vm)
     except ValueError:
         return None
+    return None if hit and pool_unread else hit
 
 
 def _prefer_nbd(settings, schedule_ids, vm_uuid):
