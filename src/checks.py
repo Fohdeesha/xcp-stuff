@@ -1557,13 +1557,79 @@ def migration_compression(pool):
 def missing_patches(pool):
     """'yum check-update' on the host the pool questions were asked of. A yum that could
     not reach its repos is Unknown with yum's own reason - which is usually the mirror,
-    and 'Update Mirror Access' on that host says which part of the path failed."""
+    and 'Update Mirror Access' on that host says which part of the path failed. On
+    XenServer the answer is xapi's instead."""
     f = pool.fact("yum_check")
     if not f.ok:
         return unknown("Missing Patches", "Unknown (%s)" % f.error if f.error else "Unknown")
+    if isinstance(f.value, dict):
+        return _missing_patches_xs(f.value)
     if f.value == 0:
         return ok("Missing Patches", "0")
     return flag("Missing Patches", "%d available" % f.value)
+
+
+def _missing_patches_xs(v):
+    """XenServer: the updates xapi lists as of the pool's last sync, and each host's
+    latest-synced-updates-applied. 'Up to date' only means up to date with that sync, so
+    the date is always printed, and an old one is not enough for a green zero."""
+    key = "Missing Patches"
+    if not v.get("supported"):
+        return unknown(key, "Unknown (this XenServer version does not track its updates in "
+                            "xapi, check for hotfixes manually)")
+    if not v.get("repositories"):
+        return unknown(key, "Unknown (no update channel is configured on this pool)")
+    # xapi writes dates with and without the dashes, depending on its version
+    synced = parsers.xapi_utc((v.get("last_sync") or "").replace("-", ""))
+    if synced is None:
+        return unknown(key, "Unknown (could not read the last sync date %r)" % v.get("last_sync"))
+    if not synced:
+        return unknown(key, "Unknown (this pool has never synced with its update channel)")
+    age = v["now"] - synced
+    when = "last synced %s ago" % parsers.format_age(age)
+
+    rows = parsers.parse_xe_records(v.get("hosts") or "")
+    states = [(r.get("name-label") or r["uuid"], r.get("latest-synced-updates-applied"))
+              for r in rows]
+    behind = sorted(name for name, state in states if state == "no")
+    undecided = sorted(name for name, state in states if state not in ("yes", "no"))
+    avail = v.get("available")
+    updates = avail["updates"] if avail else []
+
+    if behind or (avail and avail["behind"]):
+        if updates:
+            text = "%d available" % len(updates)
+        elif avail and avail["packages"]:
+            text = "%s available" % _plural(avail["packages"], "package")
+        else:
+            text = "Available"
+        if behind:
+            text += " on %d of %s" % (len(behind), _plural(len(states), "host"))
+        if not avail:
+            when = "not counted: %s; %s" % (v.get("available_error") or "no reason given", when)
+        lines = []
+        if behind:
+            lines.append("Not up to date: %s" % ", ".join(behind))
+        if undecided:
+            lines.append("Unknown: %s" % ", ".join(undecided))
+        lines += parsers.cap_lines(
+            [" ".join(x for x in (u["id"], "[%s]" % u["severity"] if u["severity"] else "",
+                                  u["title"]) if x) for u in updates],
+            config.XS_UPDATES_MAX_LINES, "more update(s)")
+        if not lines:
+            return flag(key, "%s (%s)" % (text, when))
+        return flag(key, "%s (%s), See Below" % (text, when)).with_detail(
+            "---missing patches---", "\n".join(lines))
+    if undecided:
+        return unknown(key, "Unknown (xapi cannot say whether %s up to date: %s)"
+                       % ("this host is" if len(undecided) == 1 else "these hosts are",
+                          ", ".join(undecided)))
+    if not states:
+        return unknown(key, "Unknown (no host's update state could be read)")
+    if age > config.XS_UPDATE_SYNC_MAX_DAYS * 86400:
+        return unknown(key, "Unknown (none as of the last sync, but that was %s ago)"
+                       % parsers.format_age(age))
+    return ok(key, "0 (%s)" % when)
 
 
 def update_mirror_access(host):
