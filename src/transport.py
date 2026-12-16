@@ -163,25 +163,41 @@ def _signal_group(proc, sig):
             pass
 
 
+def _group_alive(proc):
+    """Is anything left in the child's process group? Not just the child: a shell dies on
+    SIGTERM at once while what it started may ignore it, and keeps the pipes open."""
+    leader_gone = proc.poll() is not None     # reaps it, or it counts as a member for ever
+    if not hasattr(os, "killpg"):
+        return not leader_gone
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass                                  # not ours to signal, but there
+    return True
+
+
+def _stop_groups(procs):
+    """SIGTERM every group, then SIGKILL what is left of any still there after TERM_GRACE."""
+    for proc in procs:
+        _signal_group(proc, getattr(signal, "SIGTERM", 15))
+    deadline = time.monotonic() + TERM_GRACE
+    left = [p for p in procs if _group_alive(p)]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.02)
+        left = [p for p in left if _group_alive(p)]
+    for proc in left:
+        _signal_group(proc, 9)
+
+
 def kill_all_children():
     """Stop every child still running, and any from starting. For an interrupted run, not
     for normal shutdown. SIGTERM to all, a short grace, then SIGKILL the rest."""
     with _LIVE_LOCK:
         _STOPPING[0] = True
         procs = list(_LIVE)
-    if not procs:
-        return
-    for proc in procs:
-        _signal_group(proc, getattr(signal, "SIGTERM", 15))
-    deadline = time.monotonic() + TERM_GRACE
-    for proc in procs:
-        try:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
-    for proc in procs:
-        if proc.poll() is None:
-            _signal_group(proc, 9)
+    _stop_groups(procs)
 
 
 def _remote_launch(blob):
@@ -194,17 +210,6 @@ def _remote_launch(blob):
         sys.stderr.write("Warning: ignoring HEALTH_REMOTE_PYTHON=%r (expected an "
                          "interpreter name or path).\n" % pinned)
     return _REMOTE_LAUNCH % blob
-
-
-def _kill_tree(proc):
-    """SIGTERM the child's group, then SIGKILL it if it is still there after TERM_GRACE."""
-    _signal_group(proc, getattr(signal, "SIGTERM", 15))
-    try:
-        proc.wait(timeout=TERM_GRACE)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc, 9)
 
 
 def run_local_cmd(argv, timeout, env=None, stdin_text=None):
@@ -230,13 +235,13 @@ def run_local_cmd(argv, timeout, env=None, stdin_text=None):
         stopping = _STOPPING[0]
     if stopping:
         # started in the instant the run was told to stop: it was never going to be killed
-        _kill_tree(proc)
+        _stop_groups([proc])
     payload = stdin_text.encode("utf-8") if stdin_text is not None else None
     try:
         out, err = proc.communicate(input=payload, timeout=timeout)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        _stop_groups([proc])
         try:
             out, err = proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
@@ -245,7 +250,7 @@ def run_local_cmd(argv, timeout, env=None, stdin_text=None):
     except KeyboardInterrupt:
         # only ever raised in the MAIN thread, so this is the serial path; the child is in
         # its own session and never saw the ctrl-C, so it has to be told
-        _kill_tree(proc)
+        _stop_groups([proc])
         raise
     finally:
         with _LIVE_LOCK:
