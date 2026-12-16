@@ -41,7 +41,7 @@ DEFAULT_CMD_TIMEOUT = 60
 # Whole-run budget. Every command's timeout is clamped to what is left of it, so a host
 # whose xapi is wedged answers with a partial document full of explicit errors instead of
 # hanging until the transport gives up and the report loses the host entirely.
-DEADLINE = [None]
+DEADLINE = [None]  # type: list
 
 # Where a host's time actually went. Every command run on a host goes through run() or
 # grep_scan(), so this is complete by construction rather than by remembering to
@@ -1615,7 +1615,7 @@ def _url_quote(text):
     table keyed by byte strings, so a non-ASCII unicode argument raises KeyError (measured
     on 8.3's python2): it gets UTF-8 bytes, which is what the URL means anyway."""
     try:
-        from urllib import quote              # 2.7
+        from urllib import quote  # 2.7  # pyright: ignore[reportAttributeAccessIssue]
     except ImportError:
         from urllib.parse import quote        # 3
     if sys.version_info[0] < 3 and isinstance(text, _TEXT):
@@ -2212,6 +2212,7 @@ def grep_scan(path, phrases, timeout=180, ignore=None):
     lowered = [p.lower() for p in phrases]
     last = {}
     try:
+        assert proc.stdout is not None        # _popen pipes it by default
         for raw in proc.stdout:
             line = _decode(raw)
             sep = line.find(":")

@@ -50,7 +50,7 @@ def unescape(text):
             if m.group(group) is not None:
                 return chr(int(m.group(group), 16))
         char = m.group(1)
-        return _SIMPLE_ESCAPES.get(char, char)
+        return _SIMPLE_ESCAPES[char] if char in _SIMPLE_ESCAPES else char
     return _ESCAPE_RE.sub(replace, text)
 
 

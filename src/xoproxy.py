@@ -124,7 +124,9 @@ class _Transport(xmlrpc.client.SafeTransport):
         self._timeout = timeout
         self._secure = secure
 
-    def make_connection(self, host):
+    # plain http when not secure: the base class only ever uses the connection as an
+    # HTTPConnection, whatever its declared return type says
+    def make_connection(self, host):  # pyright: ignore[reportIncompatibleMethodOverride]
         if self._secure:
             conn = xmlrpc.client.SafeTransport.make_connection(self, host)
         else:

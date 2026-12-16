@@ -86,7 +86,7 @@ def execute(run, workers):
         if out:
             sys.stdout.write(out if out.endswith("\n") else out + "\n")
         if rc != 0:
-            if rc is TRANSPORT_FAILED:
+            if rc is None:                        # TRANSPORT_FAILED
                 sys.stdout.write(colors.yellow("Could not run the command") + "\n")
             elif transport.is_timeout(rc):
                 # the transport's own timeout - a command that itself EXITED 124 (GNU

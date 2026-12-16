@@ -542,7 +542,7 @@ def ping_silent(ips):
     A probe still running when the wait ends answered nothing, so it counts as silent: a
     False default read it as an answer it never gave.
     """
-    results = [None] * len(ips)
+    results = [None] * len(ips)  # type: list
 
     def probe(index, address):
         rc, _out, _err = transport.run_local_cmd(

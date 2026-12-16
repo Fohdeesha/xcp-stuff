@@ -200,7 +200,7 @@ def _fetch(addr, timeout):
                 # apart, and only one of them is safe to act on, so the CLI answers it.
                 raise RedisError("%s is empty" % IDS_KEY)
 
-            sock.sendall(_encode(["MGET"] + [RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 # `len(blobs or [])` would be a TypeError on an integer reply, and a
@@ -218,6 +218,8 @@ def _fetch(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             raise RedisError("%s%s disappeared between the two calls" % (RECORD_PREFIX, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("credential db is encrypted (%s%s is %s...)"
                              % (RECORD_PREFIX, ident, ENCRYPTION_PREFIX))
@@ -301,7 +303,7 @@ def _fetch_collection(addr, timeout, namespace):
                 raise RedisError("%s is not a set of ids" % ids_key)
             if not ids:
                 return []
-            sock.sendall(_encode(["MGET"] + [prefix + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (prefix, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -321,6 +323,8 @@ def _fetch_collection(addr, timeout, namespace):
             # decline: xo-server-db reads hash records through XO's own code
             raise RedisError("%s%s has no string value (deleted mid-read, or stored the "
                              "pre-2024 way, as a hash)" % (prefix, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (prefix, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("%s records are encrypted (%s%s)" % (namespace, prefix, ident))
         record = json.loads(blob)
@@ -376,7 +380,7 @@ def _fetch_autoload(addr, timeout):
                 # unlike the server ids, empty is a real and harmless answer here: an
                 # appliance xo-server has never started on has no metadata yet
                 return {}
-            sock.sendall(_encode(["MGET"] + [PLUGIN_RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (PLUGIN_RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -390,6 +394,8 @@ def _fetch_autoload(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             continue                      # deleted between the two calls; not our record
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (PLUGIN_RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("plugin metadata is encrypted (%s%s)"
                              % (PLUGIN_RECORD_PREFIX, ident))

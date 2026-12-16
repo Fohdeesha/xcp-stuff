@@ -24,6 +24,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+from typing import Any
 from urllib.parse import urlsplit
 import atexit
 import base64
@@ -601,7 +602,7 @@ class Fact(object):
 
     def __init__(self, ok_, value=None, error=None):
         self.ok = ok_
-        self.value = value
+        self.value = value  # type: Any        # whatever JSON the collector sent
         self.error = error
 
     def __repr__(self):
@@ -714,7 +715,8 @@ def xo_server_address(text):
     text = (text or "").strip()
     m = _XO_URL_RE.match(text)
     if not m:
-        return split_host_port(_LOOSE_URL_RE.match(text).group(1))
+        loose = _LOOSE_URL_RE.match(text)      # every part is optional: it always matches
+        return split_host_port(loose.group(1) if loose else "")
     host = m.group(5)
     if host.startswith("["):
         host = host[1:-1]
@@ -2650,7 +2652,7 @@ DEFAULT_CMD_TIMEOUT = 60
 # Whole-run budget. Every command's timeout is clamped to what is left of it, so a host
 # whose xapi is wedged answers with a partial document full of explicit errors instead of
 # hanging until the transport gives up and the report loses the host entirely.
-DEADLINE = [None]
+DEADLINE = [None]  # type: list
 
 # Where a host's time actually went. Every command run on a host goes through run() or
 # grep_scan(), so this is complete by construction rather than by remembering to
@@ -4224,7 +4226,7 @@ def _url_quote(text):
     table keyed by byte strings, so a non-ASCII unicode argument raises KeyError (measured
     on 8.3's python2): it gets UTF-8 bytes, which is what the URL means anyway."""
     try:
-        from urllib import quote              # 2.7
+        from urllib import quote  # 2.7  # pyright: ignore[reportAttributeAccessIssue]
     except ImportError:
         from urllib.parse import quote        # 3
     if sys.version_info[0] < 3 and isinstance(text, _TEXT):
@@ -4821,6 +4823,7 @@ def grep_scan(path, phrases, timeout=180, ignore=None):
     lowered = [p.lower() for p in phrases]
     last = {}
     try:
+        assert proc.stdout is not None        # _popen pipes it by default
         for raw in proc.stdout:
             line = _decode(raw)
             sep = line.find(":")
@@ -6385,7 +6388,7 @@ def _fetch(addr, timeout):
                 # apart, and only one of them is safe to act on, so the CLI answers it.
                 raise RedisError("%s is empty" % IDS_KEY)
 
-            sock.sendall(_encode(["MGET"] + [RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 # `len(blobs or [])` would be a TypeError on an integer reply, and a
@@ -6403,6 +6406,8 @@ def _fetch(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             raise RedisError("%s%s disappeared between the two calls" % (RECORD_PREFIX, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("credential db is encrypted (%s%s is %s...)"
                              % (RECORD_PREFIX, ident, ENCRYPTION_PREFIX))
@@ -6486,7 +6491,7 @@ def _fetch_collection(addr, timeout, namespace):
                 raise RedisError("%s is not a set of ids" % ids_key)
             if not ids:
                 return []
-            sock.sendall(_encode(["MGET"] + [prefix + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (prefix, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -6506,6 +6511,8 @@ def _fetch_collection(addr, timeout, namespace):
             # decline: xo-server-db reads hash records through XO's own code
             raise RedisError("%s%s has no string value (deleted mid-read, or stored the "
                              "pre-2024 way, as a hash)" % (prefix, ident))
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (prefix, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("%s records are encrypted (%s%s)" % (namespace, prefix, ident))
         record = json.loads(blob)
@@ -6561,7 +6568,7 @@ def _fetch_autoload(addr, timeout):
                 # unlike the server ids, empty is a real and harmless answer here: an
                 # appliance xo-server has never started on has no metadata yet
                 return {}
-            sock.sendall(_encode(["MGET"] + [PLUGIN_RECORD_PREFIX + i for i in ids]))
+            sock.sendall(_encode(["MGET"] + ["%s%s" % (PLUGIN_RECORD_PREFIX, i) for i in ids]))
             blobs = _read_reply(handle)
             if not isinstance(blobs, list) or len(blobs) != len(ids):
                 got = len(blobs) if isinstance(blobs, list) else "a non-list of"
@@ -6575,6 +6582,8 @@ def _fetch_autoload(addr, timeout):
     for ident, blob in zip(ids, blobs):
         if blob is None:
             continue                      # deleted between the two calls; not our record
+        if not isinstance(blob, str):
+            raise RedisError("%s%s is not a string" % (PLUGIN_RECORD_PREFIX, ident))
         if blob.startswith(ENCRYPTION_PREFIX):
             raise RedisError("plugin metadata is encrypted (%s%s)"
                              % (PLUGIN_RECORD_PREFIX, ident))
@@ -6609,7 +6618,7 @@ def unescape(text):
             if m.group(group) is not None:
                 return chr(int(m.group(group), 16))
         char = m.group(1)
-        return _SIMPLE_ESCAPES.get(char, char)
+        return _SIMPLE_ESCAPES[char] if char in _SIMPLE_ESCAPES else char
     return _ESCAPE_RE.sub(replace, text)
 
 
@@ -9371,7 +9380,8 @@ def xostor_qcow2(pool):
 
 
 def _network_line(pool, key, label, other_config_key):
-    """Shared body of the Migration Network / Backup Network lines."""
+    """Shared body of the Migration Network / Backup Network lines: (line, None) when that
+    settles it, (None, the network) when the caller has more to say."""
     oc = pool.fact("other_config")
     if not oc.ok:
         return unknown(label, "Unknown (could not read pool other-config)"), None
@@ -9414,7 +9424,7 @@ def backup_network(pool, run_env, pinger, routes=None):
     costs nothing more than it did.
     """
     line, net = _network_line(pool, "backup", "Backup Network", "xo:backupNetwork")
-    if line is not None:
+    if net is None:
         return line
 
     if run_env == "host":
@@ -9755,7 +9765,9 @@ class _Transport(xmlrpc.client.SafeTransport):
         self._timeout = timeout
         self._secure = secure
 
-    def make_connection(self, host):
+    # plain http when not secure: the base class only ever uses the connection as an
+    # HTTPConnection, whatever its declared return type says
+    def make_connection(self, host):  # pyright: ignore[reportIncompatibleMethodOverride]
         if self._secure:
             conn = xmlrpc.client.SafeTransport.make_connection(self, host)
         else:
@@ -10545,7 +10557,7 @@ def ping_silent(ips):
     A probe still running when the wait ends answered nothing, so it counts as silent: a
     False default read it as an answer it never gave.
     """
-    results = [None] * len(ips)
+    results = [None] * len(ips)  # type: list
 
     def probe(index, address):
         rc, _out, _err = transport.run_local_cmd(
@@ -10695,7 +10707,7 @@ class Report(object):
         self._section_mark = self._written
         if not self.json_mode:
             return
-        section = {"kind": kind}
+        section = {"kind": kind}  # type: dict
         if host is not None:
             section["name"] = host.name
             section["address"] = host.address
@@ -10815,7 +10827,7 @@ class Report(object):
         that diffing one against another says something. A consumer that wants to know
         when it read this knows that better than the script does.
         """
-        doc = {"script_version": config.SCRIPT_VERSION}
+        doc = {"script_version": config.SCRIPT_VERSION}  # type: dict
         doc.update(self.meta)
         hosts = []
         buckets = {}
@@ -10941,7 +10953,7 @@ def execute(run, workers):
         if out:
             sys.stdout.write(out if out.endswith("\n") else out + "\n")
         if rc != 0:
-            if rc is TRANSPORT_FAILED:
+            if rc is None:                        # TRANSPORT_FAILED
                 sys.stdout.write(colors.yellow("Could not run the command") + "\n")
             elif transport.is_timeout(rc):
                 # the transport's own timeout - a command that itself EXITED 124 (GNU
@@ -11151,7 +11163,7 @@ class Run(object):
         self.password_after_name = False   # the password was the argument after -n
         self.pw_has_backslash = False
         self.host_sweep = False
-        self.transport = None
+        self.transport = None  # type: Any     # a transport.Transport once discovered
         self.hosts = []
         self.pool = model.Pool()
         self.master_address = ""
@@ -11189,6 +11201,7 @@ class Run(object):
         except getopt.GetoptError as exc:
             sys.stderr.write("%s\n" % exc)
             usage(self.run_env)
+            return []          # not reached: usage() exits
         for opt, value in opts:
             if opt in ("-f", "--filter"):
                 self.filter_output = True
@@ -11385,7 +11398,7 @@ def resolve_target_xoa(run, args):
         if code == xodb.SELECT_UNREADABLE:
             _xodb_unreadable("there is no pool list to pick from.\n       Provide the pool "
                              "master's IP and root password as arguments instead.")
-        if code == xodb.SELECT_NONE:
+        if code == xodb.SELECT_NONE or selected is None:
             sys.stderr.write("No host IP provided and no enabled hosts found in xo-db, "
                              "please provide a host IP as an argument\n")
             sys.exit(1)
@@ -11539,7 +11552,7 @@ def discovery_spec():
     down, so this is how it is diffed against xapi's answer on a healthy one - and the
     only way to exercise it on a multi-host pool without stopping anybody's xapi.
     """
-    spec = {"want": ["pool_hosts"]}
+    spec = {"want": ["pool_hosts"]}  # type: dict
     pinned = os.environ.get("HEALTH_HOST_LIST", "")
     if pinned not in ("", "xapi", "statedb"):
         sys.stderr.write("Warning: ignoring HEALTH_HOST_LIST=%s (expected xapi or statedb).\n"

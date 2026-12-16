@@ -24,6 +24,7 @@ import signal
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+from typing import Any
 
 import checks
 import colors
@@ -224,7 +225,7 @@ class Run(object):
         self.password_after_name = False   # the password was the argument after -n
         self.pw_has_backslash = False
         self.host_sweep = False
-        self.transport = None
+        self.transport = None  # type: Any     # a transport.Transport once discovered
         self.hosts = []
         self.pool = model.Pool()
         self.master_address = ""
@@ -262,6 +263,7 @@ class Run(object):
         except getopt.GetoptError as exc:
             sys.stderr.write("%s\n" % exc)
             usage(self.run_env)
+            return []          # not reached: usage() exits
         for opt, value in opts:
             if opt in ("-f", "--filter"):
                 self.filter_output = True
@@ -458,7 +460,7 @@ def resolve_target_xoa(run, args):
         if code == xodb.SELECT_UNREADABLE:
             _xodb_unreadable("there is no pool list to pick from.\n       Provide the pool "
                              "master's IP and root password as arguments instead.")
-        if code == xodb.SELECT_NONE:
+        if code == xodb.SELECT_NONE or selected is None:
             sys.stderr.write("No host IP provided and no enabled hosts found in xo-db, "
                              "please provide a host IP as an argument\n")
             sys.exit(1)
@@ -612,7 +614,7 @@ def discovery_spec():
     down, so this is how it is diffed against xapi's answer on a healthy one - and the
     only way to exercise it on a multi-host pool without stopping anybody's xapi.
     """
-    spec = {"want": ["pool_hosts"]}
+    spec = {"want": ["pool_hosts"]}  # type: dict
     pinned = os.environ.get("HEALTH_HOST_LIST", "")
     if pinned not in ("", "xapi", "statedb"):
         sys.stderr.write("Warning: ignoring HEALTH_HOST_LIST=%s (expected xapi or statedb).\n"

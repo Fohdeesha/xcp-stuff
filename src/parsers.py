@@ -105,7 +105,8 @@ def xo_server_address(text):
     text = (text or "").strip()
     m = _XO_URL_RE.match(text)
     if not m:
-        return split_host_port(_LOOSE_URL_RE.match(text).group(1))
+        loose = _LOOSE_URL_RE.match(text)      # every part is optional: it always matches
+        return split_host_port(loose.group(1) if loose else "")
     host = m.group(5)
     if host.startswith("["):
         host = host[1:-1]

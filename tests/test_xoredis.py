@@ -214,6 +214,17 @@ def test_a_non_list_mget_reply_declines_rather_than_raising_typeerror(serve):
         xoredis._fetch(server.addr, timeout=5)
 
 
+@pytest.mark.parametrize("fetch", [
+    lambda addr: xoredis._fetch(addr, 5),
+    lambda addr: xoredis._fetch_collection(addr, 5, "job"),
+    lambda addr: xoredis._fetch_autoload(addr, 5),
+])
+def test_a_non_string_record_declines_rather_than_raising_attributeerror(serve, fetch):
+    server = serve([array([bulk("id-a")]), array([b":7\r\n"])])
+    with pytest.raises(xoredis.RedisError, match="not a string"):
+        fetch(server.addr)
+
+
 def test_a_record_that_is_not_an_object_is_declined(serve):
     server = serve([array([bulk("id-a")]), array([bulk('["not", "a", "record"]')])])
     with pytest.raises(xoredis.RedisError, match="not an object"):
