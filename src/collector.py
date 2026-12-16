@@ -395,8 +395,11 @@ def read_bounded(paths, timeout=2.0):
     A read that does not answer is left behind on its daemon thread. Asked for again while
     it is still blocked, it is simply still unanswered: no second thread, and no wait. One
     that has answered since is read afresh, so the caller sees that it moved.
+
+    `answered` is None for a read that was never made - no budget left, or no thread to be
+    had - which says nothing about the process, where False says it is blocked.
     """
-    out = dict((path, (None, False)) for path in paths)
+    out = dict((path, (None, None)) for path in paths)  # type: dict
     timeout = _clamp(timeout)
     if timeout is None or not out:
         return out
@@ -406,27 +409,31 @@ def read_bounded(paths, timeout=2.0):
         box[path] = read_file(path)
 
     CURRENT[0] = "read " + min(out) + (" and %d more" % (len(out) - 1) if len(out) > 1 else "")
-    for path in out:
-        if path in PENDING_READS:
-            if PENDING_READS[path].is_alive():
-                continue
-            del PENDING_READS[path]
-        worker = threading.Thread(target=reader, args=(path,))
-        worker.daemon = True
-        try:
-            worker.start()
-        except RuntimeError:
-            continue                # no thread to be had: not answered, like the rest
-        workers[path] = worker
-    deadline = _mono() + timeout
-    for path, worker in workers.items():
-        worker.join(max(0.0, deadline - _mono()))
-        if worker.is_alive():
-            PENDING_READS[path] = worker
-            ABANDONED.append("read " + path)
-        else:
-            out[path] = (box.get(path), True)
-    CURRENT[0] = ""
+    try:
+        for path in out:
+            if path in PENDING_READS:
+                if PENDING_READS[path].is_alive():
+                    out[path] = (None, False)
+                    continue
+                del PENDING_READS[path]
+            worker = threading.Thread(target=reader, args=(path,))
+            worker.daemon = True
+            try:
+                worker.start()
+            except (RuntimeError, threading.ThreadError):
+                continue            # no thread to be had; 2.7's is no RuntimeError
+            workers[path] = worker
+        deadline = _mono() + timeout
+        for path, worker in workers.items():
+            worker.join(max(0.0, deadline - _mono()))
+            if worker.is_alive():
+                out[path] = (None, False)
+                PENDING_READS[path] = worker
+                ABANDONED.append("read " + path)
+            else:
+                out[path] = (box.get(path), True)
+    finally:
+        CURRENT[0] = ""
     return out
 
 
@@ -863,6 +870,10 @@ def _uptime():
         return None
 
 
+# What _proc_io gives for an io that is blocked. One that was never read is None.
+IO_BLOCKED = "(io not readable)"
+
+
 def _proc_io(pids):
     """{pid: /proc/PID/io as it stands, or ""} - the byte and syscall counters, unparsed.
 
@@ -875,16 +886,32 @@ def _proc_io(pids):
     it then contributes no evidence in either direction and the CPU figure decides alone.
 
     Read on bounded threads: io takes the process's cred_guard_mutex, which a process
-    exec'ing off a dead mount holds. One that does not answer reads as a fixed text, so
-    two samples of it compare equal and the CPU figure decides - and a process whose io
-    cannot be read is itself evidence of where it is stuck.
+    exec'ing off a dead mount holds. One that does not answer is IO_BLOCKED, and the CPU
+    figure decides (see _still_stuck) - and a process whose io cannot be read is itself
+    evidence of where it is stuck.
     """
     reads = read_bounded(["/proc/%d/io" % pid for pid in pids])
     found = {}
     for pid in pids:
         text, answered = reads["/proc/%d/io" % pid]
-        found[pid] = (text or "") if answered else "(io not readable)"
+        found[pid] = (text or "") if answered else None if answered is None else IO_BLOCKED
     return found
+
+
+def _still_stuck(before, now):
+    """What to compare the next look with, or None if the process got somewhere between
+    these two (starttime, cpu_ticks, io) - or is gone, or no longer in D.
+
+    An io not read this time is no evidence that it moved: dropping the process for it
+    would print a green None over a wedge. The last reading is kept for the next look. One
+    that was blocked and has now answered did move; one never read before says nothing."""
+    if now is None or now[:2] != before[:2]:
+        return None
+    if now[2] is None or now[2] == IO_BLOCKED:
+        return before if before[2] is not None else now
+    if before[2] is None or before[2] == now[2]:
+        return now
+    return None
 
 
 # PF_KTHREAD from include/linux/sched.h (4.19): the kernel's own word on what a kernel
@@ -920,10 +947,10 @@ def _d_state_procs(pids=None):
     reason this is the primary signal rather than stat()ing mount points and seeing what
     hangs. io is the exception, and is read on bounded threads (see _proc_io).
 
-    The value carries the identity AND the progress evidence, so two samples compare with
-    a single ==: the same process (starttime pins it - a pid freed and reused in between
-    is a different process and must not inherit the first one's history), which has not
-    consumed a tick of CPU or completed a byte of I/O since the last look.
+    The value carries the identity AND the progress evidence, which _still_stuck compares
+    between two samples: the same process (starttime pins it - a pid freed and reused in
+    between is a different process and must not inherit the first one's history), which
+    has not consumed a tick of CPU or completed a byte of I/O since the last look.
 
     `pids` narrows the scan to a set already under suspicion, which is all the later
     samples need and saves re-reading every process on the host.
@@ -1051,12 +1078,13 @@ def collect_stuck_processes(spec):
         if again is None:
             return err("could not read /proc")
         if _clamp(delay or 1) is None:
-            # that look read no io at all, so every process would seem to have moved on
+            # that look read no io at all, and the rest of the window cannot be watched
             return err("not finished - the run budget was used up")
-        # one == over the whole tuple: still in D, still the same process, and not a tick
-        # of CPU or a byte of I/O since the last sample
-        watching = dict((pid, seen) for pid, seen in watching.items()
-                        if again.get(pid) == seen)
+        # still in D, still the same process, and not a tick of CPU or a byte of I/O since
+        # the last sample
+        kept = dict((pid, _still_stuck(seen, again.get(pid)))
+                    for pid, seen in watching.items())
+        watching = dict((pid, seen) for pid, seen in kept.items() if seen is not None)
 
     now = _uptime()
     if now is None:

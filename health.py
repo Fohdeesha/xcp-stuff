@@ -61,7 +61,7 @@ SCRIPT_VERSION = "3.31"
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
 MAX_PARALLEL_HOSTS = 8           # hosts collected at once (HEALTH_MAX_PARALLEL overrides)
-POOL_ASK_STUCK_MAX = 2           # other hosts to ask the pool questions once one got stuck:
+POOL_ASK_STUCK_MAX = 2           # other hosts that may get stuck on the pool questions too:
                                  # each can take REMOTE_CMD_TIMEOUT, on storage they may share
 PROGRESS_INTERVAL = 15           # seconds between 'still waiting on ...' lines, tty only
 LOCAL_CMD_TIMEOUT = 10           # max seconds a local command may run (hung xoa-updater etc)
@@ -2589,7 +2589,7 @@ class Pool(object):
             if self.payload.get("ok") is False and self.payload.get("error"):
                 # the whole pool collection failed: every pool fact carries its reason
                 return result.Fact(False, error=self.payload["error"])
-            return result.Fact(False, error="not collected")
+            return result.Fact(False, error=self.error or "not collected")
         return result.wrap(self.payload, key)
 
     def networks(self):
@@ -3015,8 +3015,11 @@ def read_bounded(paths, timeout=2.0):
     A read that does not answer is left behind on its daemon thread. Asked for again while
     it is still blocked, it is simply still unanswered: no second thread, and no wait. One
     that has answered since is read afresh, so the caller sees that it moved.
+
+    `answered` is None for a read that was never made - no budget left, or no thread to be
+    had - which says nothing about the process, where False says it is blocked.
     """
-    out = dict((path, (None, False)) for path in paths)
+    out = dict((path, (None, None)) for path in paths)  # type: dict
     timeout = _clamp(timeout)
     if timeout is None or not out:
         return out
@@ -3026,27 +3029,31 @@ def read_bounded(paths, timeout=2.0):
         box[path] = read_file(path)
 
     CURRENT[0] = "read " + min(out) + (" and %d more" % (len(out) - 1) if len(out) > 1 else "")
-    for path in out:
-        if path in PENDING_READS:
-            if PENDING_READS[path].is_alive():
-                continue
-            del PENDING_READS[path]
-        worker = threading.Thread(target=reader, args=(path,))
-        worker.daemon = True
-        try:
-            worker.start()
-        except RuntimeError:
-            continue                # no thread to be had: not answered, like the rest
-        workers[path] = worker
-    deadline = _mono() + timeout
-    for path, worker in workers.items():
-        worker.join(max(0.0, deadline - _mono()))
-        if worker.is_alive():
-            PENDING_READS[path] = worker
-            ABANDONED.append("read " + path)
-        else:
-            out[path] = (box.get(path), True)
-    CURRENT[0] = ""
+    try:
+        for path in out:
+            if path in PENDING_READS:
+                if PENDING_READS[path].is_alive():
+                    out[path] = (None, False)
+                    continue
+                del PENDING_READS[path]
+            worker = threading.Thread(target=reader, args=(path,))
+            worker.daemon = True
+            try:
+                worker.start()
+            except (RuntimeError, threading.ThreadError):
+                continue            # no thread to be had; 2.7's is no RuntimeError
+            workers[path] = worker
+        deadline = _mono() + timeout
+        for path, worker in workers.items():
+            worker.join(max(0.0, deadline - _mono()))
+            if worker.is_alive():
+                out[path] = (None, False)
+                PENDING_READS[path] = worker
+                ABANDONED.append("read " + path)
+            else:
+                out[path] = (box.get(path), True)
+    finally:
+        CURRENT[0] = ""
     return out
 
 
@@ -3483,6 +3490,10 @@ def _uptime():
         return None
 
 
+# What _proc_io gives for an io that is blocked. One that was never read is None.
+IO_BLOCKED = "(io not readable)"
+
+
 def _proc_io(pids):
     """{pid: /proc/PID/io as it stands, or ""} - the byte and syscall counters, unparsed.
 
@@ -3495,16 +3506,32 @@ def _proc_io(pids):
     it then contributes no evidence in either direction and the CPU figure decides alone.
 
     Read on bounded threads: io takes the process's cred_guard_mutex, which a process
-    exec'ing off a dead mount holds. One that does not answer reads as a fixed text, so
-    two samples of it compare equal and the CPU figure decides - and a process whose io
-    cannot be read is itself evidence of where it is stuck.
+    exec'ing off a dead mount holds. One that does not answer is IO_BLOCKED, and the CPU
+    figure decides (see _still_stuck) - and a process whose io cannot be read is itself
+    evidence of where it is stuck.
     """
     reads = read_bounded(["/proc/%d/io" % pid for pid in pids])
     found = {}
     for pid in pids:
         text, answered = reads["/proc/%d/io" % pid]
-        found[pid] = (text or "") if answered else "(io not readable)"
+        found[pid] = (text or "") if answered else None if answered is None else IO_BLOCKED
     return found
+
+
+def _still_stuck(before, now):
+    """What to compare the next look with, or None if the process got somewhere between
+    these two (starttime, cpu_ticks, io) - or is gone, or no longer in D.
+
+    An io not read this time is no evidence that it moved: dropping the process for it
+    would print a green None over a wedge. The last reading is kept for the next look. One
+    that was blocked and has now answered did move; one never read before says nothing."""
+    if now is None or now[:2] != before[:2]:
+        return None
+    if now[2] is None or now[2] == IO_BLOCKED:
+        return before if before[2] is not None else now
+    if before[2] is None or before[2] == now[2]:
+        return now
+    return None
 
 
 # PF_KTHREAD from include/linux/sched.h (4.19): the kernel's own word on what a kernel
@@ -3540,10 +3567,10 @@ def _d_state_procs(pids=None):
     reason this is the primary signal rather than stat()ing mount points and seeing what
     hangs. io is the exception, and is read on bounded threads (see _proc_io).
 
-    The value carries the identity AND the progress evidence, so two samples compare with
-    a single ==: the same process (starttime pins it - a pid freed and reused in between
-    is a different process and must not inherit the first one's history), which has not
-    consumed a tick of CPU or completed a byte of I/O since the last look.
+    The value carries the identity AND the progress evidence, which _still_stuck compares
+    between two samples: the same process (starttime pins it - a pid freed and reused in
+    between is a different process and must not inherit the first one's history), which
+    has not consumed a tick of CPU or completed a byte of I/O since the last look.
 
     `pids` narrows the scan to a set already under suspicion, which is all the later
     samples need and saves re-reading every process on the host.
@@ -3671,12 +3698,13 @@ def collect_stuck_processes(spec):
         if again is None:
             return err("could not read /proc")
         if _clamp(delay or 1) is None:
-            # that look read no io at all, so every process would seem to have moved on
+            # that look read no io at all, and the rest of the window cannot be watched
             return err("not finished - the run budget was used up")
-        # one == over the whole tuple: still in D, still the same process, and not a tick
-        # of CPU or a byte of I/O since the last sample
-        watching = dict((pid, seen) for pid, seen in watching.items()
-                        if again.get(pid) == seen)
+        # still in D, still the same process, and not a tick of CPU or a byte of I/O since
+        # the last sample
+        kept = dict((pid, _still_stuck(seen, again.get(pid)))
+                    for pid, seen in watching.items())
+        watching = dict((pid, seen) for pid, seen in kept.items() if seen is not None)
 
     now = _uptime()
     if now is None:
@@ -11640,7 +11668,7 @@ def _host_records(run, payload, forced):
         # at, where "not collected" names nothing
         sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
                          % (run.seed or "this host", stopped))
-        if "pool_hosts" in payload:
+        if "pool_hosts" in payload and not forced:
             sys.stderr.write("       xapi had not answered either: %s\n" % listed.error)
         sys.exit(1)
     if not saved.ok:
@@ -11888,16 +11916,13 @@ def collect_hosts(run):
         if cmd_host is None or not cmd_host.reachable:
             # the host we meant to ask is unreachable - xapi answers pool-wide questions
             # from any member, so ask one we can reach rather than losing the section
-            if not _collect_pool_elsewhere(run, pool_spec, run.hosts):
+            if not _collect_pool_elsewhere(run, pool_spec):
                 run.pool.error = "no reachable pool member to ask"
         elif _stopped_before_pool(cmd_host.payload):
             # it answered, but got stuck before the pool questions: the same remedy. Set
             # first, so that if nobody else can say, every pool line gives this reason
             _take_pool_answer(run, cmd_host.address, cmd_host.payload)
-            # a host that answered in full before one that got stuck as well
-            others = sorted((h for h in run.hosts if h is not cmd_host),
-                            key=lambda h: bool((h.payload or {}).get("__incomplete__")))
-            _collect_pool_elsewhere(run, pool_spec, others, most=config.POOL_ASK_STUCK_MAX)
+            _collect_pool_elsewhere(run, pool_spec)
         else:
             _take_pool_answer(run, cmd_host.address, cmd_host.payload)
 
@@ -11919,30 +11944,35 @@ def _take_pool_answer(run, address, payload):
     run.pool.payload["yum_check"] = payload.get("yum_check") or missing
 
 
-def _collect_pool_elsewhere(run, pool_spec, hosts, most=None):
-    """Ask the pool questions of the first of these hosts that answers them. True if one
-    did.
+def _collect_pool_elsewhere(run, pool_spec):
+    """Ask the pool questions of another member, until one answers them. True if one did.
 
-    A host that gets stuck costs up to the whole run budget, and storage that wedged one
-    member may well be shared, so it stops after POOL_ASK_STUCK_MAX of those. `most` caps
-    the hosts asked altogether, for when one has already been stuck."""
-    stuck = 0
-    for host in [h for h in hosts if h.reachable][:most]:
+    Those that answered in full go before any that got stuck themselves. A host that gets
+    stuck costs up to the whole run budget, and storage that wedged one member may well be
+    shared, so it stops after POOL_ASK_STUCK_MAX of those. Only the slow ones count: a
+    connection refused on the spot costs nothing, and the next host may be fine."""
+    others = sorted((h for h in run.hosts if h.reachable and h.address != run.pool_cmd_host),
+                    key=lambda h: bool((h.payload or {}).get("__incomplete__")))
+    slow = 0
+    for host in others:
+        if slow >= config.POOL_ASK_STUCK_MAX:
+            break
         progress("Asking %s for the pool's state...\n" % host.address)
+        started = _now()
         try:
             payload = run.transport.collect(host.address, pool_spec)
         except transport.CollectError as exc:
             sys.stderr.write("Failed when trying to read pool state from %s: %s\n"
                              % (host.address, exc))
+            if _now() - started > config.SSH_TIMEOUT:
+                slow += 1                # it timed out rather than being refused
             continue
         if _stopped_before_pool(payload):
             sys.stderr.write("Could not read pool state from %s: %s\n"
                              % (host.address, payload["__incomplete__"]))
             if not run.pool.payload:
                 _take_pool_answer(run, host.address, payload)
-            stuck += 1
-            if stuck >= config.POOL_ASK_STUCK_MAX:
-                break
+            slow += 1
             continue
         _take_pool_answer(run, host.address, payload)
         run.pool_cmd_host = host.address

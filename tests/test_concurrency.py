@@ -256,6 +256,67 @@ def test_an_unreachable_pool_cmd_host_does_not_settle_for_a_partial_answer():
     assert run.pool.fact("pool_uuid").ok
 
 
+def refused(_address):
+    raise transport.CollectError("connection refused")
+
+
+def then_refused(address):
+    """Fine as a host, then its second connection - the pool one - is refused."""
+    calls = []
+
+    def answer(addr):
+        calls.append(addr)
+        return {"hostname": {"ok": True, "value": "h"}} if len(calls) == 1 else refused(addr)
+    return answer
+
+
+def test_an_unreachable_pool_cmd_host_has_the_healthy_members_asked_first():
+    """Two members known to be stuck would use up the limit before the one that is not."""
+    run = make_run(["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                   {"10.0.0.1": refused, "10.0.0.2": stuck, "10.0.0.3": stuck,
+                    "10.0.0.4": payload_for})
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.4"] and run.pool.fact("pool_uuid").ok
+
+
+def test_a_refused_connection_does_not_count_against_the_stuck_limit():
+    run = make_run(["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                   {"10.0.0.1": stuck, "10.0.0.2": then_refused("10.0.0.2"),
+                    "10.0.0.3": then_refused("10.0.0.3"), "10.0.0.4": payload_for})
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.2", "10.0.0.3", "10.0.0.4"]
+    assert run.pool.fact("pool_uuid").ok
+
+
+def test_one_that_timed_out_does_count(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(main, "_now", lambda: clock[0])
+
+    def slow(address):
+        def answer(addr):
+            if clock[0] == 1000.0 and addr not in seen:
+                seen.add(addr)
+                return {"hostname": {"ok": True, "value": "h"}}
+            clock[0] += main.config.REMOTE_CMD_TIMEOUT
+            raise transport.CollectError("timed out after 300s")
+        return answer
+    seen = set()
+    hosts = ["10.0.0.%d" % n for n in range(1, 6)]
+    behaviour = {h: slow(h) for h in hosts}
+    behaviour["10.0.0.1"] = stuck
+    run = make_run(hosts, behaviour)
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.2", "10.0.0.3"]
+
+
+def test_when_no_member_can_be_asked_the_pool_lines_say_so():
+    run = make_run(["10.0.0.1", "10.0.0.2"],
+                   {"10.0.0.1": refused, "10.0.0.2": then_refused("10.0.0.2")})
+    main.collect_hosts(run)
+    for key in ("pool_uuid", "yum_check"):
+        assert run.pool.fact(key).error == "no reachable pool member to ask"
+
+
 def test_a_host_stuck_after_the_pool_questions_keeps_its_answer():
     def stuck_in_yum(address):
         doc = payload_for(address)

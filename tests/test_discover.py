@@ -152,6 +152,17 @@ def test_a_seed_stuck_after_xapi_refused_says_both(capsys):
     assert STUCK in err and "xapi refused" in err
 
 
+def test_a_stuck_seed_asked_for_state_db_does_not_blame_xapi(monkeypatch, capsys):
+    """HEALTH_HOST_LIST=statedb never asks xapi, so xapi cannot have failed to answer."""
+    monkeypatch.setenv("HEALTH_HOST_LIST", "statedb")
+    with pytest.raises(SystemExit):
+        discover_with({"pool_hosts": {"ok": False, "error": "not asked - the run asked for "
+                                                            "state.db instead"},
+                       "__incomplete__": STUCK}, "10.0.0.1")
+    err = capsys.readouterr().err
+    assert STUCK in err and "xapi" not in err
+
+
 def test_a_seed_stuck_after_it_gave_the_host_list_is_enough():
     run, hosts = discover_with(dict(payload("master"), __incomplete__=STUCK), "10.0.0.1")
     assert len(hosts) == 2 and run.master_address == "10.0.0.1"

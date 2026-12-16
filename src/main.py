@@ -643,7 +643,7 @@ def _host_records(run, payload, forced):
         # at, where "not collected" names nothing
         sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
                          % (run.seed or "this host", stopped))
-        if "pool_hosts" in payload:
+        if "pool_hosts" in payload and not forced:
             sys.stderr.write("       xapi had not answered either: %s\n" % listed.error)
         sys.exit(1)
     if not saved.ok:
@@ -891,16 +891,13 @@ def collect_hosts(run):
         if cmd_host is None or not cmd_host.reachable:
             # the host we meant to ask is unreachable - xapi answers pool-wide questions
             # from any member, so ask one we can reach rather than losing the section
-            if not _collect_pool_elsewhere(run, pool_spec, run.hosts):
+            if not _collect_pool_elsewhere(run, pool_spec):
                 run.pool.error = "no reachable pool member to ask"
         elif _stopped_before_pool(cmd_host.payload):
             # it answered, but got stuck before the pool questions: the same remedy. Set
             # first, so that if nobody else can say, every pool line gives this reason
             _take_pool_answer(run, cmd_host.address, cmd_host.payload)
-            # a host that answered in full before one that got stuck as well
-            others = sorted((h for h in run.hosts if h is not cmd_host),
-                            key=lambda h: bool((h.payload or {}).get("__incomplete__")))
-            _collect_pool_elsewhere(run, pool_spec, others, most=config.POOL_ASK_STUCK_MAX)
+            _collect_pool_elsewhere(run, pool_spec)
         else:
             _take_pool_answer(run, cmd_host.address, cmd_host.payload)
 
@@ -922,30 +919,35 @@ def _take_pool_answer(run, address, payload):
     run.pool.payload["yum_check"] = payload.get("yum_check") or missing
 
 
-def _collect_pool_elsewhere(run, pool_spec, hosts, most=None):
-    """Ask the pool questions of the first of these hosts that answers them. True if one
-    did.
+def _collect_pool_elsewhere(run, pool_spec):
+    """Ask the pool questions of another member, until one answers them. True if one did.
 
-    A host that gets stuck costs up to the whole run budget, and storage that wedged one
-    member may well be shared, so it stops after POOL_ASK_STUCK_MAX of those. `most` caps
-    the hosts asked altogether, for when one has already been stuck."""
-    stuck = 0
-    for host in [h for h in hosts if h.reachable][:most]:
+    Those that answered in full go before any that got stuck themselves. A host that gets
+    stuck costs up to the whole run budget, and storage that wedged one member may well be
+    shared, so it stops after POOL_ASK_STUCK_MAX of those. Only the slow ones count: a
+    connection refused on the spot costs nothing, and the next host may be fine."""
+    others = sorted((h for h in run.hosts if h.reachable and h.address != run.pool_cmd_host),
+                    key=lambda h: bool((h.payload or {}).get("__incomplete__")))
+    slow = 0
+    for host in others:
+        if slow >= config.POOL_ASK_STUCK_MAX:
+            break
         progress("Asking %s for the pool's state...\n" % host.address)
+        started = _now()
         try:
             payload = run.transport.collect(host.address, pool_spec)
         except transport.CollectError as exc:
             sys.stderr.write("Failed when trying to read pool state from %s: %s\n"
                              % (host.address, exc))
+            if _now() - started > config.SSH_TIMEOUT:
+                slow += 1                # it timed out rather than being refused
             continue
         if _stopped_before_pool(payload):
             sys.stderr.write("Could not read pool state from %s: %s\n"
                              % (host.address, payload["__incomplete__"]))
             if not run.pool.payload:
                 _take_pool_answer(run, host.address, payload)
-            stuck += 1
-            if stuck >= config.POOL_ASK_STUCK_MAX:
-                break
+            slow += 1
             continue
         _take_pool_answer(run, host.address, payload)
         run.pool_cmd_host = host.address

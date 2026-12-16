@@ -17,6 +17,8 @@ open_shroot under vfs_statx.
 import threading
 import time
 
+import pytest
+
 import checks
 import collector
 import config
@@ -280,6 +282,23 @@ def test_a_read_that_comes_back_to_life_is_progress(monkeypatch):
     monkeypatch.setattr("time.sleep", wake)
     out = collector.collect_stuck_processes(WEDGED_SPEC)
     assert out["value"]["total"] == 0
+
+
+@pytest.mark.parametrize("looks, stuck", [
+    (["rchar: 1", collector.IO_BLOCKED, collector.IO_BLOCKED], True),
+    (["rchar: 1", None, None], True),                   # not read: says nothing
+    (["rchar: 1", collector.IO_BLOCKED, "rchar: 1"], True),
+    (["rchar: 1", None, "rchar: 2"], False),            # compared with the last reading
+    ([None, "rchar: 1", "rchar: 1"], True),
+    ([None, "rchar: 1", "rchar: 2"], False),
+    ([None, collector.IO_BLOCKED, "rchar: 1"], False),
+    ([collector.IO_BLOCKED, None, None], True),
+    ([collector.IO_BLOCKED, None, "rchar: 1"], False),  # blocked, then it moved
+])
+def test_an_io_that_could_not_be_read_is_not_progress(monkeypatch, looks, stuck):
+    """Dropping a process because its io was not read printed a green None over a wedge."""
+    out, _clock = watch(monkeypatch, [{7: d_proc(3000, cpu=5, io=io)} for io in looks])
+    assert out["value"]["total"] == (1 if stuck else 0)
 
 
 def test_a_budget_that_runs_out_while_watching_is_never_a_green_none(monkeypatch):

@@ -240,8 +240,20 @@ def test_read_bounded_does_not_outlast_the_run_budget(monkeypatch):
     opened = []
     monkeypatch.setattr(collector, "read_file", lambda path, limit=None: opened.append(path))
     monkeypatch.setattr(collector, "DEADLINE", [collector._mono() - 1])
-    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, False)}
+    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, None)}
     assert opened == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError, type("error", (Exception,), {})])
+def test_read_bounded_survives_having_no_thread_to_read_on(monkeypatch, error):
+    """2.7's thread.error is a plain Exception, which threading names ThreadError."""
+    def start(self):
+        raise error("can't start new thread")
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    monkeypatch.setattr(threading, "ThreadError", error)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, None)}
+    assert collector.CURRENT == [""]
 
 
 SIGNALLED_MID_UPDATE = """
