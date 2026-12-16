@@ -209,6 +209,8 @@ def test_own_commands_are_recognised_by_their_exact_argv(cmd, ours):
 
 
 def test_read_bounded_gives_up_on_a_read_that_never_returns(monkeypatch):
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    monkeypatch.setattr(collector, "PENDING_READS", {})
     release = threading.Event()
 
     def stuck(path, limit=None):
@@ -216,14 +218,26 @@ def test_read_bounded_gives_up_on_a_read_that_never_returns(monkeypatch):
         return "late"
     monkeypatch.setattr(collector, "read_file", stuck)
     try:
-        assert collector.read_bounded("/proc/1/io", timeout=0.1) == (None, False)
+        assert collector.read_bounded(["/proc/1/io"], timeout=0.1) == {
+            "/proc/1/io": (None, False)}
     finally:
         release.set()
 
 
 def test_read_bounded_returns_what_answered(monkeypatch):
     monkeypatch.setattr(collector, "read_file", lambda path, limit=None: "rchar: 1\n")
-    assert collector.read_bounded("/proc/1/io") == ("rchar: 1\n", True)
+    monkeypatch.setattr(collector, "DEADLINE", [None])
+    assert collector.read_bounded(["/proc/1/io", "/proc/2/io"]) == {
+        "/proc/1/io": ("rchar: 1\n", True), "/proc/2/io": ("rchar: 1\n", True)}
+
+
+def test_read_bounded_does_not_outlast_the_run_budget(monkeypatch):
+    """Nothing is even opened once the budget is gone: the threads would only pile up."""
+    opened = []
+    monkeypatch.setattr(collector, "read_file", lambda path, limit=None: opened.append(path))
+    monkeypatch.setattr(collector, "DEADLINE", [collector._mono() - 1])
+    assert collector.read_bounded(["/proc/1/io"]) == {"/proc/1/io": (None, False)}
+    assert opened == []
 
 
 def test_kill_live_children_signals_every_registered_child(monkeypatch):

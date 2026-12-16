@@ -3000,30 +3000,57 @@ def xe(args, timeout=DEFAULT_CMD_TIMEOUT, canary=True):
     return r
 
 
-def read_bounded(path, timeout=2.0, limit=None):
-    """read_file on a thread given up after `timeout`: (text or None, answered).
+# Reads that had not answered when read_bounded() stopped waiting: path -> its thread.
+PENDING_READS = {}
+
+
+def read_bounded(paths, timeout=2.0):
+    """read_file on every path at once, each on its own thread: {path: (text or None,
+    answered)}, after `timeout` seconds - for ALL of them - or what the run budget has left.
 
     For the /proc files of a process in D state that take THAT process's locks - io and
     stack take its cred_guard_mutex, which execve holds while it opens the binary, and
     cmdline takes its mmap_sem (linux 4.19 fs/proc/base.c) - so a process exec'ing off a
     dead mount blocks a plain read of them, with no timeout, on the very host this is
-    diagnosing. A read that does not answer is left behind on its daemon thread.
+    diagnosing. Together rather than in turn, because such a host has them by the dozen,
+    and at 2s apiece they used up the whole run before the mounts were looked at.
+
+    A read that does not answer is left behind on its daemon thread. Asked for again while
+    it is still blocked, it is simply still unanswered: no second thread, and no wait. One
+    that has answered since is read afresh, so the caller sees that it moved.
     """
-    box = {}
+    out = dict((path, (None, False)) for path in paths)
+    timeout = _clamp(timeout)
+    if timeout is None or not out:
+        return out
+    box, workers = {}, {}
 
-    def reader():
-        box["text"] = read_file(path) if limit is None else read_file(path, limit)
+    def reader(path):
+        box[path] = read_file(path)
 
-    worker = threading.Thread(target=reader)
-    worker.daemon = True
-    CURRENT[0] = "read " + path
-    worker.start()
-    worker.join(timeout)
+    CURRENT[0] = "read " + min(out) + (" and %d more" % (len(out) - 1) if len(out) > 1 else "")
+    for path in out:
+        if path in PENDING_READS:
+            if PENDING_READS[path].is_alive():
+                continue
+            del PENDING_READS[path]
+        worker = threading.Thread(target=reader, args=(path,))
+        worker.daemon = True
+        try:
+            worker.start()
+        except RuntimeError:
+            continue                # no thread to be had: not answered, like the rest
+        workers[path] = worker
+    deadline = _mono() + timeout
+    for path, worker in workers.items():
+        worker.join(max(0.0, deadline - _mono()))
+        if worker.is_alive():
+            PENDING_READS[path] = worker
+            ABANDONED.append("read " + path)
+        else:
+            out[path] = (box.get(path), True)
     CURRENT[0] = ""
-    if worker.is_alive():
-        ABANDONED.append("read " + path)
-        return None, False
-    return box.get("text"), True
+    return out
 
 
 def read_file(path, limit=None):
@@ -3459,8 +3486,8 @@ def _uptime():
         return None
 
 
-def _proc_io(pid):
-    """/proc/PID/io as it stands, or "" - the byte and syscall counters, unparsed.
+def _proc_io(pids):
+    """{pid: /proc/PID/io as it stands, or ""} - the byte and syscall counters, unparsed.
 
     Compared verbatim against a later reading, so there is nothing to parse: every counter
     in it only ever grows, and it grows only when the process gets somewhere. It is the
@@ -3470,15 +3497,17 @@ def _proc_io(pid):
     "" when the kernel was built without CONFIG_TASK_IO_ACCOUNTING, which is not an error:
     it then contributes no evidence in either direction and the CPU figure decides alone.
 
-    Read on a bounded thread: io takes the process's cred_guard_mutex, which a process
+    Read on bounded threads: io takes the process's cred_guard_mutex, which a process
     exec'ing off a dead mount holds. One that does not answer reads as a fixed text, so
     two samples of it compare equal and the CPU figure decides - and a process whose io
     cannot be read is itself evidence of where it is stuck.
     """
-    text, answered = read_bounded("/proc/%d/io" % pid)
-    if not answered:
-        return "(io not readable)"
-    return text or ""
+    reads = read_bounded(["/proc/%d/io" % pid for pid in pids])
+    found = {}
+    for pid in pids:
+        text, answered = reads["/proc/%d/io" % pid]
+        found[pid] = (text or "") if answered else "(io not readable)"
+    return found
 
 
 # PF_KTHREAD from include/linux/sched.h (4.19): the kernel's own word on what a kernel
@@ -3512,7 +3541,7 @@ def _d_state_procs(pids=None):
     /proc/PID/stat is served out of kernel memory without taking the process's locks, so
     the scan itself cannot block on the very mount being investigated - which is the whole
     reason this is the primary signal rather than stat()ing mount points and seeing what
-    hangs. io is the exception, and is read on a bounded thread (see _proc_io).
+    hangs. io is the exception, and is read on bounded threads (see _proc_io).
 
     The value carries the identity AND the progress evidence, so two samples compare with
     a single ==: the same process (starttime pins it - a pid freed and reused in between
@@ -3533,22 +3562,23 @@ def _d_state_procs(pids=None):
             continue                      # exited between listdir and open: not an error
         state, starttime, cpu = parse_proc_stat(text)
         if state == "D" and starttime is not None:
-            found[pid] = (starttime, cpu, _proc_io(pid))
-    return found
+            found[pid] = (starttime, cpu)
+    io = _proc_io(sorted(found))
+    return dict((pid, seen + (io[pid],)) for pid, seen in found.items())
 
 
-def _proc_cmdline(pid):
-    """The command line, or "" when it is empty or could not be read.
+def _proc_cmdlines(pids):
+    """{pid: its command line, or "" when it is empty or could not be read}.
 
     NUL-separated, and deliberately not /proc/PID/cmdline's neighbours cwd/exe/root: those
     are symlinks INTO the filesystem, so resolving one belonging to a process stuck on a
     dead mount blocks this collector in exactly the way it is here to detect. cmdline
-    itself takes the process's mmap_sem, so it is read on a bounded thread too.
+    itself takes the process's mmap_sem, so it is read on bounded threads too.
     """
-    raw, _answered = read_bounded("/proc/%d/cmdline" % pid)
-    if not raw:
-        return ""
-    return " ".join(part for part in raw.split("\0") if part).strip()
+    reads = read_bounded(["/proc/%d/cmdline" % pid for pid in pids])
+    return dict((pid, " ".join(
+        part for part in (reads["/proc/%d/cmdline" % pid][0] or "").split("\0")
+        if part).strip()) for pid in pids)
 
 
 # argv prefixes of the commands this collector runs that can be left parked in D state by
@@ -3643,6 +3673,9 @@ def collect_stuck_processes(spec):
         again = _d_state_procs(sorted(watching))
         if again is None:
             return err("could not read /proc")
+        if _clamp(delay or 1) is None:
+            # that look read no io at all, so every process would seem to have moved on
+            return err("not finished - the run budget was used up")
         # one == over the whole tuple: still in D, still the same process, and not a tick
         # of CPU or a byte of I/O since the last sample
         watching = dict((pid, seen) for pid, seen in watching.items()
@@ -3653,13 +3686,11 @@ def collect_stuck_processes(spec):
         return err("could not read /proc/uptime")
 
     rows = []
+    cmdlines = _proc_cmdlines(sorted(watching))
     for pid, seen in watching.items():
-        # stack takes the process's cred_guard_mutex, so bounded like io and cmdline
-        stack, _answered = read_bounded("/proc/%d/stack" % pid)
-        stack = stack or ""
         stat = read_file("/proc/%d/stat" % pid) or ""
         flags = proc_flags(stat)
-        cmd = _proc_cmdline(pid)[:120]
+        cmd = cmdlines[pid][:120]
         rows.append({
             "pid": pid,
             "age": int(now - (seen[0] / ticks)),
@@ -3669,10 +3700,16 @@ def collect_stuck_processes(spec):
             # empty-cmdline reading, saying which it used
             "kernel": (bool(flags & PF_KTHREAD) if flags is not None else None),
             "own": _own_command(cmd),
-            "module": fs_module_of(stack),
-            "frame": (stack.splitlines() or [""])[0].strip()[:120],
         })
     rows.sort(key=lambda row: row["age"], reverse=True)
+    shown = rows[:cap] if cap else rows
+    # stack takes the process's cred_guard_mutex, so bounded like io and cmdline - and read
+    # only for the rows that are sent
+    stacks = read_bounded(["/proc/%d/stack" % row["pid"] for row in shown])
+    for row in shown:
+        stack = stacks["/proc/%d/stack" % row["pid"]][0] or ""
+        row["module"] = fs_module_of(stack)
+        row["frame"] = (stack.splitlines() or [""])[0].strip()[:120]
     # counted here, over ALL of them, because the cap below is what the report sees: a
     # tally taken from the sample would be printed as if it described the whole, and on
     # the host this was built for that is 24 of 25 shown being reported as 24 of 589
@@ -3684,7 +3721,7 @@ def collect_stuck_processes(spec):
                  # they really are stuck, and they really were left by this tool
                  "own_probes": len([row for row in rows if row["own"]]),
                  "watched": int(watched),
-                 "rows": rows[:cap] if cap else rows})
+                 "rows": shown})
 
 
 def collect_network_mounts(spec):
