@@ -26,6 +26,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1820,6 +1821,134 @@ def collect_update_mirror(opts):
                 os.environ[k] = v
 
 
+XAPI_SOCKET = "/var/lib/xcp/xapi"
+XS_UPDATES_TIMEOUT = 120
+
+
+def collect_missing_patches():
+    """XCP-ng is asked through yum. XenServer keeps no yum repo enabled in dom0 - yum
+    answers 'There are no enabled repos' however far behind the host is - and has xapi
+    track its updates instead."""
+    osr = os_release()
+    name = osr["value"].get("NAME", "").lower() if osr["ok"] else ""
+    if "xenserver" in name or "citrix" in name:
+        return collect_xs_updates()
+    return collect_yum_check_update()
+
+
+def xapi_local_get(path, timeout):
+    """(body, error) of a GET on xapi's own unix socket.
+
+    xapi takes a connection there as root's, so no password or session is involved. Spoken
+    by hand because curl only learned --unix-socket in 7.40, newer than CentOS 7's."""
+    if XAPI_WEDGED[0]:
+        return None, "not asked - xapi did not answer %s" % XAPI_WEDGED[0]
+    timeout = _clamp(timeout)
+    if timeout is None:
+        return None, "not asked - the run budget was used up"
+    started = _mono()
+    label = ["GET", path]
+    CURRENT[0] = _argv_text(label)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    chunks = []
+    try:
+        sock.settimeout(timeout)
+        sock.connect(XAPI_SOCKET)
+        sock.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" % path).encode("ascii"))
+        while True:
+            # settimeout is per call: the deadline is for the whole answer
+            left = timeout - (_mono() - started)
+            if left <= 0:
+                return None, "timed out"
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except socket.timeout:
+        return None, "timed out"
+    except (IOError, OSError) as exc:
+        return None, "%s: %s" % (XAPI_SOCKET, exc)
+    finally:
+        sock.close()
+        timed(label, started)
+        CURRENT[0] = ""
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    status = _decode(head).split("\r\n")[0]
+    m = re.match(r"^HTTP/\d\.\d (\d+)", status)
+    if not m:
+        return None, "no HTTP answer from xapi"
+    if m.group(1) != "200":
+        return None, "HTTP %s" % status.split(None, 1)[1].strip()
+    return _decode(body), ""
+
+
+def parse_xs_updates(text):
+    """xapi's /updates document, reduced to what the report needs, or None if it is not one.
+
+    'packages' is kept beside the updates because a pending RPM can belong to no update."""
+    try:
+        doc = json.loads(text)
+        hosts = doc["hosts"]
+        ids, packages, behind = set(), set(), 0
+        for h in hosts:
+            rpms = h.get("RPMS") or []
+            ids.update(h["updates"])
+            packages.update(rpms)
+            if h["updates"] or rpms or h.get("livepatches"):
+                behind += 1
+        info = dict((u["id"], u) for u in doc["updates"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return {"behind": behind, "packages": len(packages),
+            "updates": [{"id": i, "title": info.get(i, {}).get("title")
+                         or info.get(i, {}).get("summary") or "",
+                         "severity": info.get(i, {}).get("severity") or ""}
+                        for i in sorted(ids)]}
+
+
+def _xe_param(text, name):
+    """A param's value in xe's labelled output; None when the param is not there at all."""
+    m = re.search(r"^[ \t]*%s[ \t]*\([^)]*\)[ \t]*:[ \t]*(.*)$" % re.escape(name), text, re.M)
+    return m.group(1).strip() if m else None
+
+
+def collect_xs_updates():
+    """What xapi knows of a XenServer (8.4 and later) pool's missing updates.
+
+    All of it is relative to the pool's last sync with its update channel, so that date
+    goes along. Nothing here starts a sync. The updates themselves are only known to the
+    pool master; every member can say which hosts are up to date."""
+    # the list form: param-get on a param an older xapi lacks logs an exception there
+    r = xe(["pool-list", "params=uuid,repositories,last-update-sync"])
+    if not r.ok:
+        return err("xe pool-list last-update-sync failed (%s)" % r.why())
+    synced = _xe_param(r.out, "last-update-sync")
+    out = {"source": "xapi", "supported": synced is not None, "last_sync": synced or "",
+           "repositories": _xe_param(r.out, "repositories") or "", "now": time.time(),
+           "hosts": "", "available": None, "available_error": ""}
+    # the epoch is xapi's 'never synced'; asking then would only log an error on the host
+    if not out["supported"] or not out["repositories"] or out["last_sync"].startswith("1970"):
+        return fact(out)
+
+    if (read_file("/etc/xensource/pool.conf") or "").strip() != "master":
+        out["available_error"] = "only the pool master can count them"
+    else:
+        body, why = xapi_local_get("/updates", XS_UPDATES_TIMEOUT)
+        if body is not None:
+            out["available"] = parse_xs_updates(body)
+            why = "" if out["available"] else "xapi's /updates answer could not be read"
+        out["available_error"] = why
+
+    # after /updates, which refreshes this field when xapi has nothing cached
+    r = xe(["host-list", "params=uuid,name-label,latest-synced-updates-applied"])
+    if r.ok:
+        out["hosts"] = r.out
+    elif out["available"] is None:
+        return err("xe host-list latest-synced-updates-applied failed (%s)" % r.why())
+    return fact(out)
+
+
 def collect_yum_check_update():
     """yum check-update: rc 0 = nothing to do, rc 100 = updates listed, anything else
     means yum itself failed (broken repo, no network) - which must never read as zero.
@@ -2781,7 +2910,7 @@ def collect(spec):
         out["pool"] = guarded(collect_pool, spec, self_uuid)
 
     if "yumcheck" in want:
-        out["yum_check"] = guarded(collect_yum_check_update)
+        out["yum_check"] = guarded(collect_missing_patches)
 
     # stamped at the END: the report compares this against its own clock when the document
     # arrives, so a stamp from the start would count the whole collection as clock drift

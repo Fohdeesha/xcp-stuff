@@ -53,7 +53,7 @@ import xmlrpc.client
 # ======================================================================================
 # --- config ----------------------------------------------------------------------------
 
-SCRIPT_VERSION = "3.30"
+SCRIPT_VERSION = "3.31"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -392,6 +392,9 @@ UPDATE_MIRROR_REDIRECTOR = "mirrors.xcp-ng.org"   # the mirrorbits host the XCP-
 UPDATE_MIRROR_TIMEOUT = 10       # seconds per request to the redirector or one mirror
 UPDATE_MIRROR_BUDGET = 60        # seconds for the whole mirror probe on one host
 UPDATE_MIRROR_MAX_PROBES = 6     # mirrors fetched from, of those the redirector hands out
+XS_UPDATE_SYNC_MAX_DAYS = 14     # a XenServer pool's 'no missing patches' is only believed
+                                 # this long after its last sync with the update channel
+XS_UPDATES_MAX_LINES = 50        # missing XenServer updates listed
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
@@ -2632,6 +2635,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -4426,6 +4430,134 @@ def collect_update_mirror(opts):
                 os.environ[k] = v
 
 
+XAPI_SOCKET = "/var/lib/xcp/xapi"
+XS_UPDATES_TIMEOUT = 120
+
+
+def collect_missing_patches():
+    """XCP-ng is asked through yum. XenServer keeps no yum repo enabled in dom0 - yum
+    answers 'There are no enabled repos' however far behind the host is - and has xapi
+    track its updates instead."""
+    osr = os_release()
+    name = osr["value"].get("NAME", "").lower() if osr["ok"] else ""
+    if "xenserver" in name or "citrix" in name:
+        return collect_xs_updates()
+    return collect_yum_check_update()
+
+
+def xapi_local_get(path, timeout):
+    """(body, error) of a GET on xapi's own unix socket.
+
+    xapi takes a connection there as root's, so no password or session is involved. Spoken
+    by hand because curl only learned --unix-socket in 7.40, newer than CentOS 7's."""
+    if XAPI_WEDGED[0]:
+        return None, "not asked - xapi did not answer %s" % XAPI_WEDGED[0]
+    timeout = _clamp(timeout)
+    if timeout is None:
+        return None, "not asked - the run budget was used up"
+    started = _mono()
+    label = ["GET", path]
+    CURRENT[0] = _argv_text(label)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    chunks = []
+    try:
+        sock.settimeout(timeout)
+        sock.connect(XAPI_SOCKET)
+        sock.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" % path).encode("ascii"))
+        while True:
+            # settimeout is per call: the deadline is for the whole answer
+            left = timeout - (_mono() - started)
+            if left <= 0:
+                return None, "timed out"
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except socket.timeout:
+        return None, "timed out"
+    except (IOError, OSError) as exc:
+        return None, "%s: %s" % (XAPI_SOCKET, exc)
+    finally:
+        sock.close()
+        timed(label, started)
+        CURRENT[0] = ""
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    status = _decode(head).split("\r\n")[0]
+    m = re.match(r"^HTTP/\d\.\d (\d+)", status)
+    if not m:
+        return None, "no HTTP answer from xapi"
+    if m.group(1) != "200":
+        return None, "HTTP %s" % status.split(None, 1)[1].strip()
+    return _decode(body), ""
+
+
+def parse_xs_updates(text):
+    """xapi's /updates document, reduced to what the report needs, or None if it is not one.
+
+    'packages' is kept beside the updates because a pending RPM can belong to no update."""
+    try:
+        doc = json.loads(text)
+        hosts = doc["hosts"]
+        ids, packages, behind = set(), set(), 0
+        for h in hosts:
+            rpms = h.get("RPMS") or []
+            ids.update(h["updates"])
+            packages.update(rpms)
+            if h["updates"] or rpms or h.get("livepatches"):
+                behind += 1
+        info = dict((u["id"], u) for u in doc["updates"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return {"behind": behind, "packages": len(packages),
+            "updates": [{"id": i, "title": info.get(i, {}).get("title")
+                         or info.get(i, {}).get("summary") or "",
+                         "severity": info.get(i, {}).get("severity") or ""}
+                        for i in sorted(ids)]}
+
+
+def _xe_param(text, name):
+    """A param's value in xe's labelled output; None when the param is not there at all."""
+    m = re.search(r"^[ \t]*%s[ \t]*\([^)]*\)[ \t]*:[ \t]*(.*)$" % re.escape(name), text, re.M)
+    return m.group(1).strip() if m else None
+
+
+def collect_xs_updates():
+    """What xapi knows of a XenServer (8.4 and later) pool's missing updates.
+
+    All of it is relative to the pool's last sync with its update channel, so that date
+    goes along. Nothing here starts a sync. The updates themselves are only known to the
+    pool master; every member can say which hosts are up to date."""
+    # the list form: param-get on a param an older xapi lacks logs an exception there
+    r = xe(["pool-list", "params=uuid,repositories,last-update-sync"])
+    if not r.ok:
+        return err("xe pool-list last-update-sync failed (%s)" % r.why())
+    synced = _xe_param(r.out, "last-update-sync")
+    out = {"source": "xapi", "supported": synced is not None, "last_sync": synced or "",
+           "repositories": _xe_param(r.out, "repositories") or "", "now": time.time(),
+           "hosts": "", "available": None, "available_error": ""}
+    # the epoch is xapi's 'never synced'; asking then would only log an error on the host
+    if not out["supported"] or not out["repositories"] or out["last_sync"].startswith("1970"):
+        return fact(out)
+
+    if (read_file("/etc/xensource/pool.conf") or "").strip() != "master":
+        out["available_error"] = "only the pool master can count them"
+    else:
+        body, why = xapi_local_get("/updates", XS_UPDATES_TIMEOUT)
+        if body is not None:
+            out["available"] = parse_xs_updates(body)
+            why = "" if out["available"] else "xapi's /updates answer could not be read"
+        out["available_error"] = why
+
+    # after /updates, which refreshes this field when xapi has nothing cached
+    r = xe(["host-list", "params=uuid,name-label,latest-synced-updates-applied"])
+    if r.ok:
+        out["hosts"] = r.out
+    elif out["available"] is None:
+        return err("xe host-list latest-synced-updates-applied failed (%s)" % r.why())
+    return fact(out)
+
+
 def collect_yum_check_update():
     """yum check-update: rc 0 = nothing to do, rc 100 = updates listed, anything else
     means yum itself failed (broken repo, no network) - which must never read as zero.
@@ -5387,7 +5519,7 @@ def collect(spec):
         out["pool"] = guarded(collect_pool, spec, self_uuid)
 
     if "yumcheck" in want:
-        out["yum_check"] = guarded(collect_yum_check_update)
+        out["yum_check"] = guarded(collect_missing_patches)
 
     # stamped at the END: the report compares this against its own clock when the document
     # arrives, so a stamp from the start would count the whole collection as clock drift
@@ -8630,13 +8762,79 @@ def migration_compression(pool):
 def missing_patches(pool):
     """'yum check-update' on the host the pool questions were asked of. A yum that could
     not reach its repos is Unknown with yum's own reason - which is usually the mirror,
-    and 'Update Mirror Access' on that host says which part of the path failed."""
+    and 'Update Mirror Access' on that host says which part of the path failed. On
+    XenServer the answer is xapi's instead."""
     f = pool.fact("yum_check")
     if not f.ok:
         return unknown("Missing Patches", "Unknown (%s)" % f.error if f.error else "Unknown")
+    if isinstance(f.value, dict):
+        return _missing_patches_xs(f.value)
     if f.value == 0:
         return ok("Missing Patches", "0")
     return flag("Missing Patches", "%d available" % f.value)
+
+
+def _missing_patches_xs(v):
+    """XenServer: the updates xapi lists as of the pool's last sync, and each host's
+    latest-synced-updates-applied. 'Up to date' only means up to date with that sync, so
+    the date is always printed, and an old one is not enough for a green zero."""
+    key = "Missing Patches"
+    if not v.get("supported"):
+        return unknown(key, "Unknown (this XenServer version does not track its updates in "
+                            "xapi, check for hotfixes manually)")
+    if not v.get("repositories"):
+        return unknown(key, "Unknown (no update channel is configured on this pool)")
+    # xapi writes dates with and without the dashes, depending on its version
+    synced = parsers.xapi_utc((v.get("last_sync") or "").replace("-", ""))
+    if synced is None:
+        return unknown(key, "Unknown (could not read the last sync date %r)" % v.get("last_sync"))
+    if not synced:
+        return unknown(key, "Unknown (this pool has never synced with its update channel)")
+    age = v["now"] - synced
+    when = "last synced %s ago" % parsers.format_age(age)
+
+    rows = parsers.parse_xe_records(v.get("hosts") or "")
+    states = [(r.get("name-label") or r["uuid"], r.get("latest-synced-updates-applied"))
+              for r in rows]
+    behind = sorted(name for name, state in states if state == "no")
+    undecided = sorted(name for name, state in states if state not in ("yes", "no"))
+    avail = v.get("available")
+    updates = avail["updates"] if avail else []
+
+    if behind or (avail and avail["behind"]):
+        if updates:
+            text = "%d available" % len(updates)
+        elif avail and avail["packages"]:
+            text = "%s available" % _plural(avail["packages"], "package")
+        else:
+            text = "Available"
+        if behind:
+            text += " on %d of %s" % (len(behind), _plural(len(states), "host"))
+        if not avail:
+            when = "not counted: %s; %s" % (v.get("available_error") or "no reason given", when)
+        lines = []
+        if behind:
+            lines.append("Not up to date: %s" % ", ".join(behind))
+        if undecided:
+            lines.append("Unknown: %s" % ", ".join(undecided))
+        lines += parsers.cap_lines(
+            [" ".join(x for x in (u["id"], "[%s]" % u["severity"] if u["severity"] else "",
+                                  u["title"]) if x) for u in updates],
+            config.XS_UPDATES_MAX_LINES, "more update(s)")
+        if not lines:
+            return flag(key, "%s (%s)" % (text, when))
+        return flag(key, "%s (%s), See Below" % (text, when)).with_detail(
+            "---missing patches---", "\n".join(lines))
+    if undecided:
+        return unknown(key, "Unknown (xapi cannot say whether %s up to date: %s)"
+                       % ("this host is" if len(undecided) == 1 else "these hosts are",
+                          ", ".join(undecided)))
+    if not states:
+        return unknown(key, "Unknown (no host's update state could be read)")
+    if age > config.XS_UPDATE_SYNC_MAX_DAYS * 86400:
+        return unknown(key, "Unknown (none as of the last sync, but that was %s ago)"
+                       % parsers.format_age(age))
+    return ok(key, "0 (%s)" % when)
 
 
 def update_mirror_access(host):
@@ -12243,7 +12441,7 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT'])
+config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
 parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
@@ -12252,7 +12450,7 @@ collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
 transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_kill_tree', '_mark_incomplete', '_remote_launch', '_signal_group', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
-checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
+checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
 xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
 xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])

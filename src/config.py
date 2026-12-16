@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Every threshold, list and toggle, in one place. Same names and values as health.sh."""
 
-SCRIPT_VERSION = "3.30"
+SCRIPT_VERSION = "3.31"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -340,6 +340,9 @@ UPDATE_MIRROR_REDIRECTOR = "mirrors.xcp-ng.org"   # the mirrorbits host the XCP-
 UPDATE_MIRROR_TIMEOUT = 10       # seconds per request to the redirector or one mirror
 UPDATE_MIRROR_BUDGET = 60        # seconds for the whole mirror probe on one host
 UPDATE_MIRROR_MAX_PROBES = 6     # mirrors fetched from, of those the redirector hands out
+XS_UPDATE_SYNC_MAX_DAYS = 14     # a XenServer pool's 'no missing patches' is only believed
+                                 # this long after its last sync with the update channel
+XS_UPDATES_MAX_LINES = 50        # missing XenServer updates listed
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
