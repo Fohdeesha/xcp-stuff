@@ -2806,10 +2806,11 @@ def _decode(b):
 
 
 # Every child running right now, so a SIGTERM to the collector can take them with it: each
-# is in its own session (setsid), so nothing else would. A dict used as a set, guarded by
-# its lock - run() threads and the signal handler both touch it.
+# is in its own session (setsid), so nothing else would. A dict used as a set, and without
+# a lock on purpose: the handler runs ON the main thread, so one that thread was holding
+# when the signal came would never be released (an RLock is no better on 2.7, where it is
+# Python code a signal can land inside). Each use is one dict operation, atomic as it is.
 LIVE = {}
-LIVE_LOCK = threading.Lock()
 
 
 def _popen(argv, stdout=subprocess.PIPE):
@@ -2836,8 +2837,7 @@ def _popen(argv, stdout=subprocess.PIPE):
             # 3.6 under LANG=C encodes with the ascii filesystem codec and raises too
             argv = [a.encode("utf-8") if isinstance(a, _TEXT) else a for a in argv]
         proc = subprocess.Popen(argv, **kwargs)
-        with LIVE_LOCK:
-            LIVE[proc.pid] = proc
+        LIVE[proc.pid] = proc
         return proc, devnull
     except Exception:
         devnull.close()
@@ -2845,8 +2845,7 @@ def _popen(argv, stdout=subprocess.PIPE):
 
 
 def _forget(proc):
-    with LIVE_LOCK:
-        LIVE.pop(proc.pid, None)
+    LIVE.pop(proc.pid, None)
 
 
 def _kill(proc):
@@ -2866,9 +2865,7 @@ def _kill(proc):
 
 def kill_live_children():
     """Every running child's group, SIGKILLed - for the SIGTERM/SIGHUP handler."""
-    with LIVE_LOCK:
-        procs = list(LIVE.values())
-    for proc in procs:
+    for proc in list(LIVE.values()):
         _kill(proc)
 
 
