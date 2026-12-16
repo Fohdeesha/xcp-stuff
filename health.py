@@ -9909,7 +9909,11 @@ def call_proxy(host, token, method, timeout=None):
 
     curl reads its whole request from stdin (-K -), so the token is never in an argv a
     `ps` could show. `rotated` is True when the proxy sent a new authenticationToken
-    back, which XO would have saved and this does not."""
+    back, which XO would have saved and this does not.
+
+    Always direct, whatever https_proxy says: XO calls its proxies with an agent that
+    never reads those variables. Going through one could also fail where XO does not, and
+    puts its own CONNECT reply ahead of the headers `-D -` prints."""
     if timeout is None:
         timeout = config.XO_PROXY_TIMEOUT
     body = json.dumps({"jsonrpc": "2.0", "id": 0, "method": method})
@@ -9920,7 +9924,7 @@ def call_proxy(host, token, method, timeout=None):
         "data = " + _curl_quoted(body),
     ]) + "\n"
     rc, out, err = transport.run_local_cmd(
-        ["curl", "-sS", "-k", "-X", "POST", "--connect-timeout", "5",
+        ["curl", "-sS", "-k", "--noproxy", "*", "-X", "POST", "--connect-timeout", "5",
          "--max-time", str(timeout), "-D", "-", "-w", "\n" + _HTTP_MARK + "%{http_code}",
          "-K", "-"],
         timeout=timeout + 5, stdin_text=request)

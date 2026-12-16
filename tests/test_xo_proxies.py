@@ -9,6 +9,8 @@ built from xo-server's code, not measured.
 """
 
 import json
+import shutil
+import socket
 
 import pytest
 
@@ -156,6 +158,29 @@ def test_the_token_goes_on_stdin_never_in_argv(monkeypatch):
     assert 'header = "Cookie: authenticationToken=%s"' % TOKEN in stdin
     # the JSON body's own quotes are escaped for curl's config syntax
     assert '"method\\": \\"appliance.updater.getState\\"' in stdin
+
+
+def test_call_ignores_an_https_proxy_in_the_environment(monkeypatch, tmp_path):
+    """Through real curl: XO reaches its proxies directly, so an https_proxy exported in
+    root's shell must not be used. Here one listens, and must never be connected to."""
+    if shutil.which("curl") is None:
+        pytest.skip("no curl here")
+    monkeypatch.setenv("HOME", str(tmp_path))       # no ~/.curlrc
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    listener = socket.socket()
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, "http://127.0.0.1:%d" % listener.getsockname()[1])
+        answer, error, _rotated = xoproxy.call_proxy("127.0.0.1:1", TOKEN, "x", timeout=2)
+        assert answer is None and error
+        with pytest.raises(BlockingIOError):        # nobody is waiting to be accepted
+            listener.accept()
+    finally:
+        listener.close()
 
 
 @pytest.mark.parametrize("rc, out, err, want", [
