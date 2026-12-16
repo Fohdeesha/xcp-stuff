@@ -637,6 +637,15 @@ def _host_records(run, payload, forced):
     if listed.ok and not forced:
         return parsers.parse_host_list(listed.value)
     saved = result.wrap(payload, "pool_hosts_db")
+    stopped = payload.get("__incomplete__")
+    if stopped and "pool_hosts_db" not in payload and not listed.ok:
+        # it got stuck before it could answer: what it was stuck on is the fault to look
+        # at, where "not collected" names nothing
+        sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
+                         % (run.seed or "this host", stopped))
+        if "pool_hosts" in payload:
+            sys.stderr.write("       xapi had not answered either: %s\n" % listed.error)
+        sys.exit(1)
     if not saved.ok:
         sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
                          "       and its saved copy of the pool database could not be read "
@@ -879,39 +888,69 @@ def collect_hosts(run):
 
     if run.pool_mode:
         cmd_host = run.host_by_address(run.pool_cmd_host)
-        if cmd_host is not None and cmd_host.reachable:
-            pool_doc = cmd_host.payload.get("pool")
-            stopped = cmd_host.payload.get("__incomplete__")
-            if pool_doc is None and stopped:
-                # the host stopped before the pool questions: every pool line says so
-                pool_doc = {"ok": False, "error": "not asked - %s %s"
-                                                  % (cmd_host.address, stopped)}
-            run.pool.payload = pool_doc or {}
-            run.pool.payload["yum_check"] = cmd_host.payload.get("yum_check") or {
-                "ok": False, "error": ("not asked - %s %s" % (cmd_host.address, stopped)
-                                       if stopped else "not collected")}
-        else:
+        if cmd_host is None or not cmd_host.reachable:
             # the host we meant to ask is unreachable - xapi answers pool-wide questions
             # from any member, so ask one we can reach rather than losing the section
-            _collect_pool_elsewhere(run, pool_spec)
+            if not _collect_pool_elsewhere(run, pool_spec, run.hosts):
+                run.pool.error = "no reachable pool member to ask"
+        elif _stopped_before_pool(cmd_host.payload):
+            # it answered, but got stuck before the pool questions: the same remedy. Set
+            # first, so that if nobody else can say, every pool line gives this reason
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
+            # a host that answered in full before one that got stuck as well
+            others = sorted((h for h in run.hosts if h is not cmd_host),
+                            key=lambda h: bool((h.payload or {}).get("__incomplete__")))
+            _collect_pool_elsewhere(run, pool_spec, others, most=config.POOL_ASK_STUCK_MAX)
+        else:
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
 
 
-def _collect_pool_elsewhere(run, pool_spec):
-    for host in run.hosts:
-        if not host.reachable:
-            continue
+def _stopped_before_pool(payload):
+    """Did this host's collector give up before it reached the pool questions?"""
+    return payload.get("pool") is None and bool(payload.get("__incomplete__"))
+
+
+def _take_pool_answer(run, address, payload):
+    """Make this host's answer the pool's - or, for what it never got to, its reason."""
+    stopped = payload.get("__incomplete__")
+    missing = {"ok": False, "error": "not asked - %s %s" % (address, stopped)
+                                     if stopped else "not collected"}
+    pool_doc = payload.get("pool")
+    if pool_doc is None and stopped:
+        pool_doc = dict(missing)
+    run.pool.payload = pool_doc or {}
+    run.pool.payload["yum_check"] = payload.get("yum_check") or missing
+
+
+def _collect_pool_elsewhere(run, pool_spec, hosts, most=None):
+    """Ask the pool questions of the first of these hosts that answers them. True if one
+    did.
+
+    A host that gets stuck costs up to the whole run budget, and storage that wedged one
+    member may well be shared, so it stops after POOL_ASK_STUCK_MAX of those. `most` caps
+    the hosts asked altogether, for when one has already been stuck."""
+    stuck = 0
+    for host in [h for h in hosts if h.reachable][:most]:
+        progress("Asking %s for the pool's state...\n" % host.address)
         try:
             payload = run.transport.collect(host.address, pool_spec)
         except transport.CollectError as exc:
             sys.stderr.write("Failed when trying to read pool state from %s: %s\n"
                              % (host.address, exc))
             continue
-        run.pool.payload = payload.get("pool") or {}
-        run.pool.payload["yum_check"] = payload.get("yum_check") or {
-            "ok": False, "error": "not collected"}
+        if _stopped_before_pool(payload):
+            sys.stderr.write("Could not read pool state from %s: %s\n"
+                             % (host.address, payload["__incomplete__"]))
+            if not run.pool.payload:
+                _take_pool_answer(run, host.address, payload)
+            stuck += 1
+            if stuck >= config.POOL_ASK_STUCK_MAX:
+                break
+            continue
+        _take_pool_answer(run, host.address, payload)
         run.pool_cmd_host = host.address
-        return
-    run.pool.error = "no reachable pool member to ask"
+        return True
+    return False
 
 
 def _now():

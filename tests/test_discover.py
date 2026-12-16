@@ -127,3 +127,31 @@ def test_unreadable_pool_conf_leaves_the_master_unset():
     run, _ = discover_with(doc, "10.0.0.1")
     assert run.master_address == ""
     assert run.master_name == ""
+
+
+# --------------------------------------------------------------------------------------
+# a seed that got stuck before it could say
+# --------------------------------------------------------------------------------------
+
+STUCK = "gave up after 240s stuck in 'xe host-list'"
+
+
+def test_a_stuck_seed_names_what_it_was_stuck_on(capsys):
+    with pytest.raises(SystemExit) as exc:
+        discover_with({"__incomplete__": STUCK}, "10.0.0.1")
+    err = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert "'10.0.0.1': " + STUCK in err and "not collected" not in err
+
+
+def test_a_seed_stuck_after_xapi_refused_says_both(capsys):
+    with pytest.raises(SystemExit):
+        discover_with({"pool_hosts": {"ok": False, "error": "xapi refused"},
+                       "__incomplete__": STUCK}, "10.0.0.1")
+    err = capsys.readouterr().err
+    assert STUCK in err and "xapi refused" in err
+
+
+def test_a_seed_stuck_after_it_gave_the_host_list_is_enough():
+    run, hosts = discover_with(dict(payload("master"), __incomplete__=STUCK), "10.0.0.1")
+    assert len(hosts) == 2 and run.master_address == "10.0.0.1"

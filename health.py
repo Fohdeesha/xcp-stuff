@@ -61,6 +61,8 @@ SCRIPT_VERSION = "3.31"
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
 MAX_PARALLEL_HOSTS = 8           # hosts collected at once (HEALTH_MAX_PARALLEL overrides)
+POOL_ASK_STUCK_MAX = 2           # other hosts to ask the pool questions once one got stuck:
+                                 # each can take REMOTE_CMD_TIMEOUT, on storage they may share
 PROGRESS_INTERVAL = 15           # seconds between 'still waiting on ...' lines, tty only
 LOCAL_CMD_TIMEOUT = 10           # max seconds a local command may run (hung xoa-updater etc)
 XO_REDIS_TIMEOUT = 2             # reading xo's server records straight from redis: 0.002s
@@ -11598,6 +11600,15 @@ def _host_records(run, payload, forced):
     if listed.ok and not forced:
         return parsers.parse_host_list(listed.value)
     saved = result.wrap(payload, "pool_hosts_db")
+    stopped = payload.get("__incomplete__")
+    if stopped and "pool_hosts_db" not in payload and not listed.ok:
+        # it got stuck before it could answer: what it was stuck on is the fault to look
+        # at, where "not collected" names nothing
+        sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
+                         % (run.seed or "this host", stopped))
+        if "pool_hosts" in payload:
+            sys.stderr.write("       xapi had not answered either: %s\n" % listed.error)
+        sys.exit(1)
     if not saved.ok:
         sys.stderr.write("ERROR: Could not retrieve pool host addresses from '%s': %s\n"
                          "       and its saved copy of the pool database could not be read "
@@ -11840,39 +11851,69 @@ def collect_hosts(run):
 
     if run.pool_mode:
         cmd_host = run.host_by_address(run.pool_cmd_host)
-        if cmd_host is not None and cmd_host.reachable:
-            pool_doc = cmd_host.payload.get("pool")
-            stopped = cmd_host.payload.get("__incomplete__")
-            if pool_doc is None and stopped:
-                # the host stopped before the pool questions: every pool line says so
-                pool_doc = {"ok": False, "error": "not asked - %s %s"
-                                                  % (cmd_host.address, stopped)}
-            run.pool.payload = pool_doc or {}
-            run.pool.payload["yum_check"] = cmd_host.payload.get("yum_check") or {
-                "ok": False, "error": ("not asked - %s %s" % (cmd_host.address, stopped)
-                                       if stopped else "not collected")}
-        else:
+        if cmd_host is None or not cmd_host.reachable:
             # the host we meant to ask is unreachable - xapi answers pool-wide questions
             # from any member, so ask one we can reach rather than losing the section
-            _collect_pool_elsewhere(run, pool_spec)
+            if not _collect_pool_elsewhere(run, pool_spec, run.hosts):
+                run.pool.error = "no reachable pool member to ask"
+        elif _stopped_before_pool(cmd_host.payload):
+            # it answered, but got stuck before the pool questions: the same remedy. Set
+            # first, so that if nobody else can say, every pool line gives this reason
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
+            # a host that answered in full before one that got stuck as well
+            others = sorted((h for h in run.hosts if h is not cmd_host),
+                            key=lambda h: bool((h.payload or {}).get("__incomplete__")))
+            _collect_pool_elsewhere(run, pool_spec, others, most=config.POOL_ASK_STUCK_MAX)
+        else:
+            _take_pool_answer(run, cmd_host.address, cmd_host.payload)
 
 
-def _collect_pool_elsewhere(run, pool_spec):
-    for host in run.hosts:
-        if not host.reachable:
-            continue
+def _stopped_before_pool(payload):
+    """Did this host's collector give up before it reached the pool questions?"""
+    return payload.get("pool") is None and bool(payload.get("__incomplete__"))
+
+
+def _take_pool_answer(run, address, payload):
+    """Make this host's answer the pool's - or, for what it never got to, its reason."""
+    stopped = payload.get("__incomplete__")
+    missing = {"ok": False, "error": "not asked - %s %s" % (address, stopped)
+                                     if stopped else "not collected"}
+    pool_doc = payload.get("pool")
+    if pool_doc is None and stopped:
+        pool_doc = dict(missing)
+    run.pool.payload = pool_doc or {}
+    run.pool.payload["yum_check"] = payload.get("yum_check") or missing
+
+
+def _collect_pool_elsewhere(run, pool_spec, hosts, most=None):
+    """Ask the pool questions of the first of these hosts that answers them. True if one
+    did.
+
+    A host that gets stuck costs up to the whole run budget, and storage that wedged one
+    member may well be shared, so it stops after POOL_ASK_STUCK_MAX of those. `most` caps
+    the hosts asked altogether, for when one has already been stuck."""
+    stuck = 0
+    for host in [h for h in hosts if h.reachable][:most]:
+        progress("Asking %s for the pool's state...\n" % host.address)
         try:
             payload = run.transport.collect(host.address, pool_spec)
         except transport.CollectError as exc:
             sys.stderr.write("Failed when trying to read pool state from %s: %s\n"
                              % (host.address, exc))
             continue
-        run.pool.payload = payload.get("pool") or {}
-        run.pool.payload["yum_check"] = payload.get("yum_check") or {
-            "ok": False, "error": "not collected"}
+        if _stopped_before_pool(payload):
+            sys.stderr.write("Could not read pool state from %s: %s\n"
+                             % (host.address, payload["__incomplete__"]))
+            if not run.pool.payload:
+                _take_pool_answer(run, host.address, payload)
+            stuck += 1
+            if stuck >= config.POOL_ASK_STUCK_MAX:
+                break
+            continue
+        _take_pool_answer(run, host.address, payload)
         run.pool_cmd_host = host.address
-        return
-    run.pool.error = "no reachable pool member to ask"
+        return True
+    return False
 
 
 def _now():
@@ -12477,7 +12518,7 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
+config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
 parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])

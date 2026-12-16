@@ -6,6 +6,8 @@ SCRIPT_VERSION = "3.31"
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
 MAX_PARALLEL_HOSTS = 8           # hosts collected at once (HEALTH_MAX_PARALLEL overrides)
+POOL_ASK_STUCK_MAX = 2           # other hosts to ask the pool questions once one got stuck:
+                                 # each can take REMOTE_CMD_TIMEOUT, on storage they may share
 PROGRESS_INTERVAL = 15           # seconds between 'still waiting on ...' lines, tty only
 LOCAL_CMD_TIMEOUT = 10           # max seconds a local command may run (hung xoa-updater etc)
 XO_REDIS_TIMEOUT = 2             # reading xo's server records straight from redis: 0.002s

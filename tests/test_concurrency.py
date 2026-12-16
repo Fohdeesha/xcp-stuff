@@ -201,6 +201,75 @@ def test_only_the_pool_cmd_host_is_asked_the_pool_questions(monkeypatch):
     assert asked["10.0.0.3"] == ("host",)
 
 
+STUCK = "gave up after 240s stuck in 'df -hP'"
+
+
+def stuck(_address):
+    """What a collector that gave up in the host phase sends: no pool key at all."""
+    return {"hostname": {"ok": True, "value": "h"}, "__incomplete__": STUCK}
+
+
+def stuck_when_asked_again(address):
+    """Fine as a host, stuck on the pool questions: the second call is the pool one."""
+    calls = []
+
+    def answer(addr):
+        calls.append(addr)
+        return {"hostname": {"ok": True, "value": "h"}} if len(calls) == 1 else stuck(addr)
+    return answer
+
+
+def pool_calls(run):
+    return [a for a, want in run.transport.seen if want == ("pool", "yumcheck")]
+
+
+def test_a_stuck_pool_cmd_host_has_the_pool_asked_elsewhere():
+    """It answered in part, so it is reachable - and the pool section used to be lost for
+    it, with healthy members never asked. One that got stuck itself is asked last."""
+    run = make_run(["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+                   {"10.0.0.1": stuck, "10.0.0.2": stuck, "10.0.0.3": payload_for})
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.3"]
+    assert run.pool.fact("pool_uuid").value == "u" and run.pool.fact("yum_check").ok
+    assert run.pool_cmd_host == "10.0.0.3"
+
+
+def test_when_nobody_else_can_answer_the_stuck_host_is_still_the_reason():
+    hosts = ["10.0.0.%d" % n for n in range(1, 6)]
+    behaviour = {h: stuck_when_asked_again(h) for h in hosts}
+    behaviour["10.0.0.1"] = stuck
+    run = make_run(hosts, behaviour)
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.2", "10.0.0.3"]       # two more, not the whole pool
+    for key in ("pool_uuid", "yum_check"):
+        assert run.pool.fact(key).error == "not asked - 10.0.0.1 " + STUCK
+
+
+def test_an_unreachable_pool_cmd_host_does_not_settle_for_a_partial_answer():
+    def dead(_address):
+        raise transport.CollectError("no route to host")
+    run = make_run(["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+                   {"10.0.0.1": dead, "10.0.0.2": stuck_when_asked_again("10.0.0.2"),
+                    "10.0.0.3": payload_for})
+    main.collect_hosts(run)
+    assert pool_calls(run) == ["10.0.0.2", "10.0.0.3"]
+    assert run.pool.fact("pool_uuid").ok
+
+
+def test_a_host_stuck_after_the_pool_questions_keeps_its_answer():
+    def stuck_in_yum(address):
+        doc = payload_for(address)
+        del doc["yum_check"]
+        doc["__incomplete__"] = STUCK
+        return doc
+    run = make_run(["10.0.0.1", "10.0.0.2"],
+                   {"10.0.0.1": stuck_in_yum, "10.0.0.2": payload_for})
+    main.collect_hosts(run)
+    assert pool_calls(run) == []
+    assert run.pool.fact("pool_uuid").ok
+    assert run.pool.fact("yum_check").error == "not asked - 10.0.0.1 " + STUCK
+
+
 def test_the_cap_actually_caps_and_the_rest_queue(monkeypatch):
     """More hosts than workers: every host is still collected, and never more than the
     cap at once. The cap is the whole reason a forty-host pool does not open forty ssh
