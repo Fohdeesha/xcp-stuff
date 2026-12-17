@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 import atexit
 import base64
+import binascii
 import calendar
 import fnmatch
 import getopt
@@ -56,7 +57,7 @@ import xmlrpc.client
 # ======================================================================================
 # --- config ----------------------------------------------------------------------------
 
-SCRIPT_VERSION = "3.32"
+SCRIPT_VERSION = "3.33"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -400,6 +401,13 @@ UPDATE_MIRROR_MAX_PROBES = 6     # mirrors fetched from, of those the redirector
 XS_UPDATE_SYNC_MAX_DAYS = 14     # a XenServer pool's 'no missing patches' is only believed
                                  # this long after its last sync with the update channel
 XS_UPDATES_MAX_LINES = 50        # missing XenServer updates listed
+CERT_EXPIRY_WARN_DAYS = 30       # a certificate this close to its expiry date is flagged
+CERT_FILES = [                   # (path on every host, what it is), read by TLS Certificates
+    ("/etc/xensource/xapi-ssl.pem", "host"),        # what XO and API clients connect to
+    ("/etc/xensource/xapi-pool-tls.pem", "pool"),   # pool-internal, 8.2 and later
+]
+CERT_CA_DIR = "/etc/stunnel/certs"   # CA certificates installed with pool-install-ca-certificate
+XOA_CERT_TIMEOUT = 5             # seconds for the TLS handshake with one of xo-server's ports
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
@@ -438,6 +446,7 @@ POOL_RUN = {
     "xostor_versions": True,
     "xostor_missing_devices": True,
     "update_mirror_access": True,
+    "tls_certificates": True,
 }
 
 
@@ -2483,6 +2492,157 @@ def http_proxy_address(url):
     return "%s:%d" % (host, port) if port else host
 
 
+# --------------------------------------------------------------------------------------
+# X.509 certificates
+# --------------------------------------------------------------------------------------
+
+# 2.5.4.3, commonName, as DER encodes the OID's body
+_OID_CN = b"\x55\x04\x03"
+
+
+def _der_element(data, pos):
+    """(tag, start, end) of the DER element at pos: its value is data[start:end]. Raises
+    ValueError when it runs off the end, so a truncated certificate cannot read as one."""
+    if pos + 2 > len(data):
+        raise ValueError("truncated")
+    tag, length = data[pos], data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        count = length & 0x7f
+        if not 1 <= count <= 4 or pos + count > len(data):
+            raise ValueError("bad length")
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    if pos + length > len(data):
+        raise ValueError("truncated")
+    return tag, pos, pos + length
+
+
+def _der_children(data, start, end):
+    """The (tag, start, end) of every element directly inside data[start:end]."""
+    out = []
+    while start < end:
+        tag, vstart, vend = _der_element(data, start)
+        out.append((tag, vstart, vend))
+        start = vend
+    return out
+
+
+def _der_time(tag, raw):
+    """UTCTime (0x17) or GeneralizedTime (0x18), as RFC 5280 has them - always in UTC,
+    always with seconds - as an epoch."""
+    text = raw.decode("ascii")
+    if not text.endswith("Z"):
+        raise ValueError("time not in UTC: %r" % text)
+    if tag == 0x17:
+        if len(text) != 13:
+            raise ValueError("bad UTCTime %r" % text)
+        year = int(text[:2])
+        year += 1900 if year >= 50 else 2000      # RFC 5280 4.1.2.5.1
+        rest = text[2:12]
+    elif tag == 0x18:
+        if len(text) != 15:
+            raise ValueError("bad GeneralizedTime %r" % text)
+        year = int(text[:4])
+        rest = text[4:14]
+    else:
+        raise ValueError("not a time")
+    month, day, hour, minute, second = [int(rest[i:i + 2]) for i in range(0, 10, 2)]
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+
+
+def _der_common_name(data, start, end):
+    """The last commonName of a Name, or "" - the last, because it is the most specific."""
+    found = ""
+    for _set_tag, s_start, s_end in _der_children(data, start, end):
+        for _tag, a_start, a_end in _der_children(data, s_start, s_end):
+            parts = _der_children(data, a_start, a_end)
+            if len(parts) != 2 or parts[0][0] != 0x06:
+                continue
+            if data[parts[0][1]:parts[0][2]] != _OID_CN:
+                continue
+            vtag, v_start, v_end = parts[1]
+            raw = data[v_start:v_end]
+            found = raw.decode("utf-16-be", "replace") if vtag == 0x1e else \
+                raw.decode("utf-8", "replace")
+    return found
+
+
+def parse_x509(der):
+    """What the report needs of one DER certificate: {"subject", "not_before",
+    "not_after", "self_signed"}, the times as epochs - or None when it is not one.
+
+    By hand, because the collector runs on dom0's 2.7 with nothing but the standard
+    library, and the ssl module only decodes a certificate it has verified."""
+    try:
+        _tag, c_start, c_end = _der_element(der, 0)
+        tbs_tag, t_start, t_end = _der_children(der, c_start, c_end)[0]
+        if _tag != 0x30 or tbs_tag != 0x30:
+            return None
+        fields = _der_children(der, t_start, t_end)
+        if fields and fields[0][0] == 0xa0:          # [0] version, absent on a v1 cert
+            fields = fields[1:]
+        # serialNumber, signature, issuer, validity, subject
+        if len(fields) < 5 or any(f[0] != t for f, t in
+                                  zip(fields, (0x02, 0x30, 0x30, 0x30, 0x30))):
+            return None
+        issuer, validity, subject = fields[2], fields[3], fields[4]
+        times = _der_children(der, validity[1], validity[2])
+        if len(times) != 2:
+            return None
+        return {
+            "subject": _der_common_name(der, subject[1], subject[2]),
+            "not_before": _der_time(times[0][0], der[times[0][1]:times[0][2]]),
+            "not_after": _der_time(times[1][0], der[times[1][1]:times[1][2]]),
+            "self_signed": der[issuer[1]:issuer[2]] == der[subject[1]:subject[2]],
+        }
+    except (ValueError, IndexError, UnicodeDecodeError, OverflowError):
+        return None
+
+
+def parse_pem_body(b64):
+    """parse_x509 of one PEM block's base64 body, or None."""
+    try:
+        der = base64.b64decode(b64.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        return None
+    return parse_x509(der)
+
+
+def proc_net_listeners(text, inodes):
+    """[(address, port)] of the LISTEN rows of /proc/net/tcp or tcp6 whose socket inode is
+    one of `inodes`. The kernel writes an address as 32-bit words in host byte order - on
+    x86, each word's bytes reversed."""
+    out = []
+    for line in text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 10 or cols[3] != "0A" or cols[9] not in inodes:
+            continue
+        hexaddr, _, hexport = cols[1].partition(":")
+        try:
+            raw = bytes.fromhex(hexaddr)
+            if len(raw) not in (4, 16):
+                continue
+            packed = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+            addr = ipaddress.ip_address(packed)
+            port = int(hexport, 16)
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        out.append((str(addr), port))
+    return out
+
+
+def loopback_for(address):
+    """Where to reach a listener from this machine: a wildcard bind through loopback, a
+    specific address as itself."""
+    addr = ipaddress.ip_address(address)
+    if addr.is_unspecified:
+        return "::1" if addr.version == 6 else "127.0.0.1"
+    return address
+
+
 # ======================================================================================
 # --- model -----------------------------------------------------------------------------
 
@@ -4027,6 +4187,50 @@ TASK_TIMEOUT_CONF_DIR = "/etc/xapi.conf.d"
 _TASK_TIMEOUT_RE = re.compile(r"^\s*pending_task_timeout[ \t]*=[ \t]*(.*)$")
 
 
+_PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+
+def pem_certificate_bodies(text):
+    """The base64 body of every CERTIFICATE block, whitespace removed. Only those: the
+    host's xapi-ssl.pem holds its private key too, and that never leaves the host."""
+    return ["".join(body.split()) for body in _PEM_CERT_RE.findall(text or "")]
+
+
+def _cert_file(path, role):
+    entry = {"path": path, "role": role}
+    if not os.path.exists(path):
+        entry["missing"] = True
+        return entry
+    text = read_file(path)
+    if text is None:
+        entry["error"] = "could not read it"
+    else:
+        entry["certs"] = pem_certificate_bodies(text)
+    return entry
+
+
+def collect_tls_certificates(opts):
+    """Every certificate this host serves or trusts, as PEM bodies for the report to read:
+    its TLS certificate (what XO and every API client connect to), its pool-internal one
+    (8.2 and later; what the other members check), and the CA certificates installed to
+    verify others with. Read off disk, so it answers with xapi down too."""
+    opts = opts or {}
+    files = [_cert_file(path, role) for path, role in (opts.get("files") or [])]
+    ca_dir = opts.get("ca_dir") or ""
+    if ca_dir and os.path.isdir(ca_dir):
+        try:
+            names = sorted(os.listdir(ca_dir))
+        except OSError as exc:
+            files.append({"path": ca_dir, "role": "ca", "error": "could not list it (%s)" % exc})
+            names = []
+        for name in names:
+            path = os.path.join(ca_dir, name)
+            # xapi names what it installs <name>.pem; nothing else there is a certificate
+            if name.endswith(".pem") and os.path.isfile(path):
+                files.append(_cert_file(path, "ca"))
+    return fact({"now": time.time(), "files": files})
+
+
 def task_timeout_values(text):
     """The pending_task_timeout settings in one xapi config file, read the way xapi
     reads it (xen-api v26.1.19 xcp_service.ml Config_file): everything from the first '#'
@@ -5537,6 +5741,7 @@ def collect(spec):
         out["crash_dumps"] = guarded(collect_crash_dumps, spec.get("crash_ignore_file") or "")
         out["coredumps"] = guarded(collect_coredumps, spec.get("coredump_dir") or "")
         out["failed_units"] = guarded(collect_failed_units)
+        out["tls_certs"] = guarded(collect_tls_certificates, spec.get("tls_certs"))
         if out["failed_units"]["ok"] and STATIC_VDIS_UNIT in out["failed_units"]["value"]:
             out["static_vdis"] = guarded(collect_static_vdis)
         out["task_timeout"] = guarded(collect_task_timeout_override)
@@ -7709,6 +7914,104 @@ def coredumps(host):
     shown = parsers.cap_lines(rows, config.COREDUMP_MAX_LINES, "older coredump(s)")
     return flag("Coredumps Present", "Yes - %d file(s), see below" % len(rows)).with_detail(
         "Coredumps (%s)" % config.COREDUMP_DIR, "\n".join(shown))
+
+
+_CERT_ROLES = {"host": "host certificate", "pool": "pool certificate", "ca": "trusted CA"}
+
+
+def _cert_date(epoch):
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch))
+
+
+def _cert_days(seconds):
+    days = int(seconds // 86400)
+    return "under a day" if days < 1 else _plural(days, "day")
+
+
+def certificate_verdict(key, certs, unreadable, now):
+    """One line for a set of certificates: certs is [(label, parse_x509 result)],
+    unreadable is [(label, why)], now the clock they are judged by.
+
+    Expired, expiring within CERT_EXPIRY_WARN_DAYS, and not valid yet are findings. A
+    certificate that could not be read is Unknown, never a pass: it is the one most
+    likely to be the problem."""
+    warn = config.CERT_EXPIRY_WARN_DAYS * 86400
+    expired, expiring, early, details = 0, 0, 0, []
+    for label, cert in sorted(certs, key=lambda c: c[1]["not_after"]):
+        name = "%s, CN=%s" % (label, cert["subject"]) if cert["subject"] else label
+        left = cert["not_after"] - now
+        if cert["not_before"] > now:
+            early += 1
+            details.append("%s: not valid until %s, in %s" % (
+                name, _cert_date(cert["not_before"]), _cert_days(cert["not_before"] - now)))
+        if left <= 0:
+            expired += 1
+            details.append("%s: EXPIRED %s, %s ago" % (
+                name, _cert_date(cert["not_after"]), _cert_days(-left)))
+        elif left <= warn:
+            expiring += 1
+            details.append("%s: expires %s, in %s" % (
+                name, _cert_date(cert["not_after"]), _cert_days(left)))
+    details += ["%s: could not be checked (%s)" % (label, why) for label, why in unreadable]
+
+    parts = []
+    if expired:
+        parts.append("%d expired" % expired)
+    if expiring:
+        parts.append("%d expiring within %d days" % (expiring, config.CERT_EXPIRY_WARN_DAYS))
+    if early:
+        parts.append("%d not valid yet" % early)
+    if parts:
+        return flag(key, ", ".join(parts) + ", See Below").with_detail(
+            "---%s---" % key.lower(), "\n".join(details))
+    if unreadable:
+        if len(unreadable) == 1:
+            return unknown(key, "Unknown (%s: %s)" % unreadable[0])
+        return unknown(key, "Unknown (%d could not be checked), See Below"
+                       % len(unreadable)).with_detail("---%s---" % key.lower(),
+                                                      "\n".join(details))
+    if not certs:
+        return unknown(key, "Unknown (no certificate found)")
+    soonest = min((cert for _label, cert in certs), key=lambda c: c["not_after"])
+    return ok(key, "OK (%s, soonest expires %s, in %s)" % (
+        _plural(len(certs), "certificate"), _cert_date(soonest["not_after"]),
+        _cert_days(soonest["not_after"] - now)))
+
+
+def tls_certificates(host):
+    """The host's TLS certificate, its pool-internal one and its trusted CAs, judged by the
+    host's own clock: an expired host certificate is XO losing the pool the moment it
+    reconnects, an expired pool one is members refusing each other once TLS verification
+    is on."""
+    key = "TLS Certificates"
+    f = host.fact("tls_certs")
+    if not f.ok:
+        return unknown(key, "Unknown (%s)" % f.error)
+    v = f.value or {}
+    certs, unreadable = [], []
+    for entry in v.get("files") or []:
+        label = "%s %s" % (_CERT_ROLES.get(entry.get("role"), "certificate"), entry["path"])
+        if entry.get("missing"):
+            # the pool certificate came with 8.2, and no CA need be installed - but every
+            # host has a TLS certificate
+            if entry.get("role") == "host":
+                unreadable.append((label, "not there"))
+            continue
+        if entry.get("error"):
+            unreadable.append((label, entry["error"]))
+            continue
+        bodies = entry.get("certs") or []
+        if not bodies:
+            unreadable.append((label, "no certificate in it"))
+        for i, body in enumerate(bodies):
+            # a chain file holds the issuers after the leaf; number them past the first
+            shown = label if len(bodies) == 1 else "%s #%d" % (label, i + 1)
+            cert = parsers.parse_pem_body(body)
+            if cert is None:
+                unreadable.append((shown, "could not be decoded"))
+            else:
+                certs.append((shown, cert))
+    return certificate_verdict(key, certs, unreadable, v.get("now") or time.time())
 
 
 def host_collection(host):
@@ -10399,6 +10702,20 @@ def _meminfo():
 _HEAP_PROBE = "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit))"
 
 
+def _xo_server_pid():
+    """(pid, None) of the running xo-server, as systemd knows it, or (None, why)."""
+    rc, out, err = transport.run_local_cmd(
+        ["systemctl", "show", "-p", "MainPID", "--value", "xo-server"],
+        timeout=config.LOCAL_CMD_TIMEOUT)
+    pid = out.strip()
+    if rc != 0 or not pid.isdigit():
+        return None, "could not ask systemd for xo-server's process (%s)" % (
+            "timed out" if rc == 124 else (err.strip() or "exit %d" % rc))
+    if pid == "0":
+        return None, "xo-server is not running"
+    return pid, None
+
+
 def _xo_server_heap():
     """(limit_mb, source, error): the heap limit the RUNNING xo-server has.
 
@@ -10413,15 +10730,9 @@ def _xo_server_heap():
     xo-server.service would make its real default smaller still (node sizes it from the
     constrained memory), never larger.
     """
-    rc, out, err = transport.run_local_cmd(
-        ["systemctl", "show", "-p", "MainPID", "--value", "xo-server"],
-        timeout=config.LOCAL_CMD_TIMEOUT)
-    pid = out.strip()
-    if rc != 0 or not pid.isdigit():
-        return None, None, "could not ask systemd for xo-server's process (%s)" % (
-            "timed out" if rc == 124 else (err.strip() or "exit %d" % rc))
-    if pid == "0":
-        return None, None, "xo-server is not running"
+    pid, why = _xo_server_pid()
+    if pid is None:
+        return None, None, why
     try:
         with open("/proc/%s/cmdline" % pid, "rb") as fh:
             argv = fh.read().decode("utf-8", "replace").split("\0")
@@ -10462,6 +10773,84 @@ def heap_limit_line(total_mb, limit_mb, source, error):
         return flag("XO-Server Memory Limit",
                     text + "; XO's rule is %d%%, %d MB)" % (config.XO_HEAP_TARGET_PCT, target))
     return ok("XO-Server Memory Limit", text + ")")
+
+
+def _xo_server_listeners(pid):
+    """[(address, port)] of every TCP socket xo-server's process is listening on: the
+    sockets among its open files, looked up in the kernel's tables."""
+    inodes = set()
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        try:
+            link = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+        except OSError:
+            continue        # closed since the listing
+        if link.startswith("socket:["):
+            inodes.add(link[len("socket:["):-1])
+    found = []
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as fh:
+                text = fh.read()
+        except (IOError, OSError):
+            continue        # no tcp6 on a kernel booted without IPv6
+        for entry in parsers.proc_net_listeners(text, inodes):
+            if entry not in found:
+                found.append(entry)
+    return found
+
+
+def _peer_certificate(address, port):
+    """The DER certificate a TLS handshake with address:port is answered with. Nothing is
+    verified: what is wanted is the certificate, whoever signed it. Raises ssl.SSLError
+    for a port that does not speak TLS."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((address, port), timeout=config.XOA_CERT_TIMEOUT) as sock:
+        with context.wrap_socket(sock) as tls:
+            return tls.getpeercert(binary_form=True)
+
+
+def certificate_line():
+    """XOA TLS Certificate: what xo-server actually presents on each of its HTTPS ports -
+    read off the wire, so it is the certificate browsers and the API see, wherever the
+    config put it and whether autoCert made it."""
+    key = "XOA TLS Certificate"
+    pid, why = _xo_server_pid()
+    if pid is None:
+        return unknown(key, "Unknown (%s)" % why)
+    try:
+        listeners = _xo_server_listeners(pid)
+    except (IOError, OSError) as exc:
+        return unknown(key, "Unknown (could not read xo-server's sockets: %s)" % exc)
+    if not listeners:
+        return unknown(key, "Unknown (xo-server is listening on no TCP port)")
+    certs, unreadable, plain, silent = [], [], [], []
+    for address, port in listeners:
+        target = parsers.loopback_for(address)
+        label = "port %d" % port if target != address else "%s port %d" % (address, port)
+        try:
+            der = _peer_certificate(target, port)
+        except ssl.SSLError:
+            plain.append(port)          # plain HTTP, most likely the port 80 redirect
+            continue
+        except (OSError, ValueError) as exc:
+            # a port that is not HTTP at all can sit on a ClientHello until the timeout;
+            # it only matters when no port answered with a certificate
+            silent.append("%s: %s" % (label, exc))
+            continue
+        cert = parsers.parse_x509(der) if der else None
+        if cert is None:
+            unreadable.append((label, "its certificate could not be decoded"))
+        else:
+            certs.append((label, cert))
+    if not certs and not unreadable:
+        if silent:
+            return unknown(key, "Unknown (no port of xo-server completed a TLS handshake: %s)"
+                           % "; ".join(silent))
+        return info(key, "None (xo-server serves no HTTPS, only plain HTTP on port %s)"
+                    % ", ".join(str(p) for p in sorted(set(plain))))
+    return checks.certificate_verdict(key, certs, unreadable, time.time())
 
 
 def _dmesg():
@@ -10600,6 +10989,7 @@ def lines():
     out.append(_plugins_line(data))
     # asks each proxy's own updater, so it does not depend on this appliance's being up
     out.append(guard(xoproxy.KEY, xoproxy.line))
+    out.append(guard("XOA TLS Certificate", certificate_line))
 
     osv = _os_version()
     out.append(ok("OS Version", osv) if osv else unknown("OS Version", "Unknown"))
@@ -11186,6 +11576,7 @@ def _host_spec(with_smapi):
         "crash_ignore_file": config.CRASH_IGNORE_FILE,
         "coredump_dir": config.COREDUMP_DIR,
         "xostor_vg": config.XOSTOR_VG,
+        "tls_certs": {"files": config.CERT_FILES, "ca_dir": config.CERT_CA_DIR},
         "update_mirror": {"redirector": config.UPDATE_MIRROR_REDIRECTOR,
                           "timeout": config.UPDATE_MIRROR_TIMEOUT,
                           "budget": config.UPDATE_MIRROR_BUDGET,
@@ -12188,6 +12579,7 @@ def per_host_checks():
         ("crash_logs_present", "Crash Logs Present", checks.crash_logs),
         ("coredumps_present", "Coredumps Present", checks.coredumps),
         ("failed_units", "Failed Systemd Units", checks.failed_units),
+        ("tls_certificates", "TLS Certificates", checks.tls_certificates),
         ("tap_ctl_list", "Tapdisk Status", checks.tap_status),
         ("task_timeout_override", "XAPI Task Timeout Override", checks.task_timeout_override),
         ("lacp_negotiation", "LACP Negotiation Issues", checks.lacp),
@@ -12586,18 +12978,18 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
+config = _module('config', ['CERT_CA_DIR', 'CERT_EXPIRY_WARN_DAYS', 'CERT_FILES', 'COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CERT_TIMEOUT', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
-parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
+parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_OID_CN', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_der_children', '_der_common_name', '_der_element', '_der_time', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'loopback_for', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pem_body', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_x509', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'proc_net_listeners', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
 model = _module('model', ['Host', 'Pool'])
 collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
 transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_group_alive', '_mark_incomplete', '_remote_launch', '_signal_group', '_stop_groups', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
-checks = _module('checks', ['NBD_XOSTOR_RISK', '_backup_moved_elsewhere', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
+checks = _module('checks', ['NBD_XOSTOR_RISK', '_CERT_ROLES', '_backup_moved_elsewhere', '_cert_date', '_cert_days', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'certificate_verdict', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'tls_certificates', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
 xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_NOT_XAPI', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
-xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
+xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_peer_certificate', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', '_xo_server_listeners', '_xo_server_pid', 'certificate_line', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])
 runcmd = _module('runcmd', ['TRANSPORT_FAILED', '_run_one', 'execute'])
 

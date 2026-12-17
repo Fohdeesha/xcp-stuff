@@ -1407,6 +1407,50 @@ TASK_TIMEOUT_CONF_DIR = "/etc/xapi.conf.d"
 _TASK_TIMEOUT_RE = re.compile(r"^\s*pending_task_timeout[ \t]*=[ \t]*(.*)$")
 
 
+_PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+
+def pem_certificate_bodies(text):
+    """The base64 body of every CERTIFICATE block, whitespace removed. Only those: the
+    host's xapi-ssl.pem holds its private key too, and that never leaves the host."""
+    return ["".join(body.split()) for body in _PEM_CERT_RE.findall(text or "")]
+
+
+def _cert_file(path, role):
+    entry = {"path": path, "role": role}
+    if not os.path.exists(path):
+        entry["missing"] = True
+        return entry
+    text = read_file(path)
+    if text is None:
+        entry["error"] = "could not read it"
+    else:
+        entry["certs"] = pem_certificate_bodies(text)
+    return entry
+
+
+def collect_tls_certificates(opts):
+    """Every certificate this host serves or trusts, as PEM bodies for the report to read:
+    its TLS certificate (what XO and every API client connect to), its pool-internal one
+    (8.2 and later; what the other members check), and the CA certificates installed to
+    verify others with. Read off disk, so it answers with xapi down too."""
+    opts = opts or {}
+    files = [_cert_file(path, role) for path, role in (opts.get("files") or [])]
+    ca_dir = opts.get("ca_dir") or ""
+    if ca_dir and os.path.isdir(ca_dir):
+        try:
+            names = sorted(os.listdir(ca_dir))
+        except OSError as exc:
+            files.append({"path": ca_dir, "role": "ca", "error": "could not list it (%s)" % exc})
+            names = []
+        for name in names:
+            path = os.path.join(ca_dir, name)
+            # xapi names what it installs <name>.pem; nothing else there is a certificate
+            if name.endswith(".pem") and os.path.isfile(path):
+                files.append(_cert_file(path, "ca"))
+    return fact({"now": time.time(), "files": files})
+
+
 def task_timeout_values(text):
     """The pending_task_timeout settings in one xapi config file, read the way xapi
     reads it (xen-api v26.1.19 xcp_service.ml Config_file): everything from the first '#'
@@ -2917,6 +2961,7 @@ def collect(spec):
         out["crash_dumps"] = guarded(collect_crash_dumps, spec.get("crash_ignore_file") or "")
         out["coredumps"] = guarded(collect_coredumps, spec.get("coredump_dir") or "")
         out["failed_units"] = guarded(collect_failed_units)
+        out["tls_certs"] = guarded(collect_tls_certificates, spec.get("tls_certs"))
         if out["failed_units"]["ok"] and STATIC_VDIS_UNIT in out["failed_units"]["value"]:
             out["static_vdis"] = guarded(collect_static_vdis)
         out["task_timeout"] = guarded(collect_task_timeout_override)

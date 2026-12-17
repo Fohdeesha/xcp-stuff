@@ -7,6 +7,8 @@ diff that dropped duplicate package names, the util.inspect scan, the timedatect
 generations, the record splitting that merged two SRs' VDIs into one.
 """
 
+import base64
+import binascii
 import calendar
 import fnmatch
 import ipaddress
@@ -1867,3 +1869,154 @@ def http_proxy_address(url):
     if ":" in host:
         host = "[%s]" % host
     return "%s:%d" % (host, port) if port else host
+
+
+# --------------------------------------------------------------------------------------
+# X.509 certificates
+# --------------------------------------------------------------------------------------
+
+# 2.5.4.3, commonName, as DER encodes the OID's body
+_OID_CN = b"\x55\x04\x03"
+
+
+def _der_element(data, pos):
+    """(tag, start, end) of the DER element at pos: its value is data[start:end]. Raises
+    ValueError when it runs off the end, so a truncated certificate cannot read as one."""
+    if pos + 2 > len(data):
+        raise ValueError("truncated")
+    tag, length = data[pos], data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        count = length & 0x7f
+        if not 1 <= count <= 4 or pos + count > len(data):
+            raise ValueError("bad length")
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    if pos + length > len(data):
+        raise ValueError("truncated")
+    return tag, pos, pos + length
+
+
+def _der_children(data, start, end):
+    """The (tag, start, end) of every element directly inside data[start:end]."""
+    out = []
+    while start < end:
+        tag, vstart, vend = _der_element(data, start)
+        out.append((tag, vstart, vend))
+        start = vend
+    return out
+
+
+def _der_time(tag, raw):
+    """UTCTime (0x17) or GeneralizedTime (0x18), as RFC 5280 has them - always in UTC,
+    always with seconds - as an epoch."""
+    text = raw.decode("ascii")
+    if not text.endswith("Z"):
+        raise ValueError("time not in UTC: %r" % text)
+    if tag == 0x17:
+        if len(text) != 13:
+            raise ValueError("bad UTCTime %r" % text)
+        year = int(text[:2])
+        year += 1900 if year >= 50 else 2000      # RFC 5280 4.1.2.5.1
+        rest = text[2:12]
+    elif tag == 0x18:
+        if len(text) != 15:
+            raise ValueError("bad GeneralizedTime %r" % text)
+        year = int(text[:4])
+        rest = text[4:14]
+    else:
+        raise ValueError("not a time")
+    month, day, hour, minute, second = [int(rest[i:i + 2]) for i in range(0, 10, 2)]
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+
+
+def _der_common_name(data, start, end):
+    """The last commonName of a Name, or "" - the last, because it is the most specific."""
+    found = ""
+    for _set_tag, s_start, s_end in _der_children(data, start, end):
+        for _tag, a_start, a_end in _der_children(data, s_start, s_end):
+            parts = _der_children(data, a_start, a_end)
+            if len(parts) != 2 or parts[0][0] != 0x06:
+                continue
+            if data[parts[0][1]:parts[0][2]] != _OID_CN:
+                continue
+            vtag, v_start, v_end = parts[1]
+            raw = data[v_start:v_end]
+            found = raw.decode("utf-16-be", "replace") if vtag == 0x1e else \
+                raw.decode("utf-8", "replace")
+    return found
+
+
+def parse_x509(der):
+    """What the report needs of one DER certificate: {"subject", "not_before",
+    "not_after", "self_signed"}, the times as epochs - or None when it is not one.
+
+    By hand, because the collector runs on dom0's 2.7 with nothing but the standard
+    library, and the ssl module only decodes a certificate it has verified."""
+    try:
+        _tag, c_start, c_end = _der_element(der, 0)
+        tbs_tag, t_start, t_end = _der_children(der, c_start, c_end)[0]
+        if _tag != 0x30 or tbs_tag != 0x30:
+            return None
+        fields = _der_children(der, t_start, t_end)
+        if fields and fields[0][0] == 0xa0:          # [0] version, absent on a v1 cert
+            fields = fields[1:]
+        # serialNumber, signature, issuer, validity, subject
+        if len(fields) < 5 or any(f[0] != t for f, t in
+                                  zip(fields, (0x02, 0x30, 0x30, 0x30, 0x30))):
+            return None
+        issuer, validity, subject = fields[2], fields[3], fields[4]
+        times = _der_children(der, validity[1], validity[2])
+        if len(times) != 2:
+            return None
+        return {
+            "subject": _der_common_name(der, subject[1], subject[2]),
+            "not_before": _der_time(times[0][0], der[times[0][1]:times[0][2]]),
+            "not_after": _der_time(times[1][0], der[times[1][1]:times[1][2]]),
+            "self_signed": der[issuer[1]:issuer[2]] == der[subject[1]:subject[2]],
+        }
+    except (ValueError, IndexError, UnicodeDecodeError, OverflowError):
+        return None
+
+
+def parse_pem_body(b64):
+    """parse_x509 of one PEM block's base64 body, or None."""
+    try:
+        der = base64.b64decode(b64.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        return None
+    return parse_x509(der)
+
+
+def proc_net_listeners(text, inodes):
+    """[(address, port)] of the LISTEN rows of /proc/net/tcp or tcp6 whose socket inode is
+    one of `inodes`. The kernel writes an address as 32-bit words in host byte order - on
+    x86, each word's bytes reversed."""
+    out = []
+    for line in text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 10 or cols[3] != "0A" or cols[9] not in inodes:
+            continue
+        hexaddr, _, hexport = cols[1].partition(":")
+        try:
+            raw = bytes.fromhex(hexaddr)
+            if len(raw) not in (4, 16):
+                continue
+            packed = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+            addr = ipaddress.ip_address(packed)
+            port = int(hexport, 16)
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        out.append((str(addr), port))
+    return out
+
+
+def loopback_for(address):
+    """Where to reach a listener from this machine: a wildcard bind through loopback, a
+    specific address as itself."""
+    addr = ipaddress.ip_address(address)
+    if addr.is_unspecified:
+        return "::1" if addr.version == 6 else "127.0.0.1"
+    return address
