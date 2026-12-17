@@ -14,7 +14,10 @@ and everything it runs goes through transport.run_local_cmd, which is thread-saf
 import json
 import os
 import re
+import socket
+import ssl
 import threading
+import time
 
 import checks
 import colors
@@ -23,7 +26,7 @@ import parsers
 import transport
 import xoproxy
 import xoredis
-from result import FLAG, INFO, OK, Fact, Line, flag, guard, ok, unknown
+from result import FLAG, INFO, OK, Fact, Line, flag, guard, info, ok, unknown
 
 
 # exit statuses of a bare `xoa-updater` that are an answer: 0, and 2, which it also
@@ -293,6 +296,20 @@ def _meminfo():
 _HEAP_PROBE = "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit))"
 
 
+def _xo_server_pid():
+    """(pid, None) of the running xo-server, as systemd knows it, or (None, why)."""
+    rc, out, err = transport.run_local_cmd(
+        ["systemctl", "show", "-p", "MainPID", "--value", "xo-server"],
+        timeout=config.LOCAL_CMD_TIMEOUT)
+    pid = out.strip()
+    if rc != 0 or not pid.isdigit():
+        return None, "could not ask systemd for xo-server's process (%s)" % (
+            "timed out" if rc == 124 else (err.strip() or "exit %d" % rc))
+    if pid == "0":
+        return None, "xo-server is not running"
+    return pid, None
+
+
 def _xo_server_heap():
     """(limit_mb, source, error): the heap limit the RUNNING xo-server has.
 
@@ -307,15 +324,9 @@ def _xo_server_heap():
     xo-server.service would make its real default smaller still (node sizes it from the
     constrained memory), never larger.
     """
-    rc, out, err = transport.run_local_cmd(
-        ["systemctl", "show", "-p", "MainPID", "--value", "xo-server"],
-        timeout=config.LOCAL_CMD_TIMEOUT)
-    pid = out.strip()
-    if rc != 0 or not pid.isdigit():
-        return None, None, "could not ask systemd for xo-server's process (%s)" % (
-            "timed out" if rc == 124 else (err.strip() or "exit %d" % rc))
-    if pid == "0":
-        return None, None, "xo-server is not running"
+    pid, why = _xo_server_pid()
+    if pid is None:
+        return None, None, why
     try:
         with open("/proc/%s/cmdline" % pid, "rb") as fh:
             argv = fh.read().decode("utf-8", "replace").split("\0")
@@ -356,6 +367,84 @@ def heap_limit_line(total_mb, limit_mb, source, error):
         return flag("XO-Server Memory Limit",
                     text + "; XO's rule is %d%%, %d MB)" % (config.XO_HEAP_TARGET_PCT, target))
     return ok("XO-Server Memory Limit", text + ")")
+
+
+def _xo_server_listeners(pid):
+    """[(address, port)] of every TCP socket xo-server's process is listening on: the
+    sockets among its open files, looked up in the kernel's tables."""
+    inodes = set()
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        try:
+            link = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+        except OSError:
+            continue        # closed since the listing
+        if link.startswith("socket:["):
+            inodes.add(link[len("socket:["):-1])
+    found = []
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as fh:
+                text = fh.read()
+        except (IOError, OSError):
+            continue        # no tcp6 on a kernel booted without IPv6
+        for entry in parsers.proc_net_listeners(text, inodes):
+            if entry not in found:
+                found.append(entry)
+    return found
+
+
+def _peer_certificate(address, port):
+    """The DER certificate a TLS handshake with address:port is answered with. Nothing is
+    verified: what is wanted is the certificate, whoever signed it. Raises ssl.SSLError
+    for a port that does not speak TLS."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((address, port), timeout=config.XOA_CERT_TIMEOUT) as sock:
+        with context.wrap_socket(sock) as tls:
+            return tls.getpeercert(binary_form=True)
+
+
+def certificate_line():
+    """XOA TLS Certificate: what xo-server actually presents on each of its HTTPS ports -
+    read off the wire, so it is the certificate browsers and the API see, wherever the
+    config put it and whether autoCert made it."""
+    key = "XOA TLS Certificate"
+    pid, why = _xo_server_pid()
+    if pid is None:
+        return unknown(key, "Unknown (%s)" % why)
+    try:
+        listeners = _xo_server_listeners(pid)
+    except (IOError, OSError) as exc:
+        return unknown(key, "Unknown (could not read xo-server's sockets: %s)" % exc)
+    if not listeners:
+        return unknown(key, "Unknown (xo-server is listening on no TCP port)")
+    certs, unreadable, plain, silent = [], [], [], []
+    for address, port in listeners:
+        target = parsers.loopback_for(address)
+        label = "port %d" % port if target != address else "%s port %d" % (address, port)
+        try:
+            der = _peer_certificate(target, port)
+        except ssl.SSLError:
+            plain.append(port)          # plain HTTP, most likely the port 80 redirect
+            continue
+        except (OSError, ValueError) as exc:
+            # a port that is not HTTP at all can sit on a ClientHello until the timeout;
+            # it only matters when no port answered with a certificate
+            silent.append("%s: %s" % (label, exc))
+            continue
+        cert = parsers.parse_x509(der) if der else None
+        if cert is None:
+            unreadable.append((label, "its certificate could not be decoded"))
+        else:
+            certs.append((label, cert))
+    if not certs and not unreadable:
+        if silent:
+            return unknown(key, "Unknown (no port of xo-server completed a TLS handshake: %s)"
+                           % "; ".join(silent))
+        return info(key, "None (xo-server serves no HTTPS, only plain HTTP on port %s)"
+                    % ", ".join(str(p) for p in sorted(set(plain))))
+    return checks.certificate_verdict(key, certs, unreadable, time.time())
 
 
 def _dmesg():
@@ -494,6 +583,7 @@ def lines():
     out.append(_plugins_line(data))
     # asks each proxy's own updater, so it does not depend on this appliance's being up
     out.append(guard(xoproxy.KEY, xoproxy.line))
+    out.append(guard("XOA TLS Certificate", certificate_line))
 
     osv = _os_version()
     out.append(ok("OS Version", osv) if osv else unknown("OS Version", "Unknown"))

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Every threshold, list and toggle, in one place. Same names and values as health.sh."""
 
-SCRIPT_VERSION = "3.32"
+SCRIPT_VERSION = "3.33"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -345,6 +345,13 @@ UPDATE_MIRROR_MAX_PROBES = 6     # mirrors fetched from, of those the redirector
 XS_UPDATE_SYNC_MAX_DAYS = 14     # a XenServer pool's 'no missing patches' is only believed
                                  # this long after its last sync with the update channel
 XS_UPDATES_MAX_LINES = 50        # missing XenServer updates listed
+CERT_EXPIRY_WARN_DAYS = 30       # a certificate this close to its expiry date is flagged
+CERT_FILES = [                   # (path on every host, what it is), read by TLS Certificates
+    ("/etc/xensource/xapi-ssl.pem", "host"),        # what XO and API clients connect to
+    ("/etc/xensource/xapi-pool-tls.pem", "pool"),   # pool-internal, 8.2 and later
+]
+CERT_CA_DIR = "/etc/stunnel/certs"   # CA certificates installed with pool-install-ca-certificate
+XOA_CERT_TIMEOUT = 5             # seconds for the TLS handshake with one of xo-server's ports
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
@@ -383,4 +390,5 @@ POOL_RUN = {
     "xostor_versions": True,
     "xostor_missing_devices": True,
     "update_mirror_access": True,
+    "tls_certificates": True,
 }

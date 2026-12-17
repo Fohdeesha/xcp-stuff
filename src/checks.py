@@ -7,6 +7,7 @@ tool is built around, and here it is the only way the code is shaped.
 """
 
 import re
+import time
 
 import colors
 import config
@@ -419,6 +420,104 @@ def coredumps(host):
     shown = parsers.cap_lines(rows, config.COREDUMP_MAX_LINES, "older coredump(s)")
     return flag("Coredumps Present", "Yes - %d file(s), see below" % len(rows)).with_detail(
         "Coredumps (%s)" % config.COREDUMP_DIR, "\n".join(shown))
+
+
+_CERT_ROLES = {"host": "host certificate", "pool": "pool certificate", "ca": "trusted CA"}
+
+
+def _cert_date(epoch):
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch))
+
+
+def _cert_days(seconds):
+    days = int(seconds // 86400)
+    return "under a day" if days < 1 else _plural(days, "day")
+
+
+def certificate_verdict(key, certs, unreadable, now):
+    """One line for a set of certificates: certs is [(label, parse_x509 result)],
+    unreadable is [(label, why)], now the clock they are judged by.
+
+    Expired, expiring within CERT_EXPIRY_WARN_DAYS, and not valid yet are findings. A
+    certificate that could not be read is Unknown, never a pass: it is the one most
+    likely to be the problem."""
+    warn = config.CERT_EXPIRY_WARN_DAYS * 86400
+    expired, expiring, early, details = 0, 0, 0, []
+    for label, cert in sorted(certs, key=lambda c: c[1]["not_after"]):
+        name = "%s, CN=%s" % (label, cert["subject"]) if cert["subject"] else label
+        left = cert["not_after"] - now
+        if cert["not_before"] > now:
+            early += 1
+            details.append("%s: not valid until %s, in %s" % (
+                name, _cert_date(cert["not_before"]), _cert_days(cert["not_before"] - now)))
+        if left <= 0:
+            expired += 1
+            details.append("%s: EXPIRED %s, %s ago" % (
+                name, _cert_date(cert["not_after"]), _cert_days(-left)))
+        elif left <= warn:
+            expiring += 1
+            details.append("%s: expires %s, in %s" % (
+                name, _cert_date(cert["not_after"]), _cert_days(left)))
+    details += ["%s: could not be checked (%s)" % (label, why) for label, why in unreadable]
+
+    parts = []
+    if expired:
+        parts.append("%d expired" % expired)
+    if expiring:
+        parts.append("%d expiring within %d days" % (expiring, config.CERT_EXPIRY_WARN_DAYS))
+    if early:
+        parts.append("%d not valid yet" % early)
+    if parts:
+        return flag(key, ", ".join(parts) + ", See Below").with_detail(
+            "---%s---" % key.lower(), "\n".join(details))
+    if unreadable:
+        if len(unreadable) == 1:
+            return unknown(key, "Unknown (%s: %s)" % unreadable[0])
+        return unknown(key, "Unknown (%d could not be checked), See Below"
+                       % len(unreadable)).with_detail("---%s---" % key.lower(),
+                                                      "\n".join(details))
+    if not certs:
+        return unknown(key, "Unknown (no certificate found)")
+    soonest = min((cert for _label, cert in certs), key=lambda c: c["not_after"])
+    return ok(key, "OK (%s, soonest expires %s, in %s)" % (
+        _plural(len(certs), "certificate"), _cert_date(soonest["not_after"]),
+        _cert_days(soonest["not_after"] - now)))
+
+
+def tls_certificates(host):
+    """The host's TLS certificate, its pool-internal one and its trusted CAs, judged by the
+    host's own clock: an expired host certificate is XO losing the pool the moment it
+    reconnects, an expired pool one is members refusing each other once TLS verification
+    is on."""
+    key = "TLS Certificates"
+    f = host.fact("tls_certs")
+    if not f.ok:
+        return unknown(key, "Unknown (%s)" % f.error)
+    v = f.value or {}
+    certs, unreadable = [], []
+    for entry in v.get("files") or []:
+        label = "%s %s" % (_CERT_ROLES.get(entry.get("role"), "certificate"), entry["path"])
+        if entry.get("missing"):
+            # the pool certificate came with 8.2, and no CA need be installed - but every
+            # host has a TLS certificate
+            if entry.get("role") == "host":
+                unreadable.append((label, "not there"))
+            continue
+        if entry.get("error"):
+            unreadable.append((label, entry["error"]))
+            continue
+        bodies = entry.get("certs") or []
+        if not bodies:
+            unreadable.append((label, "no certificate in it"))
+        for i, body in enumerate(bodies):
+            # a chain file holds the issuers after the leaf; number them past the first
+            shown = label if len(bodies) == 1 else "%s #%d" % (label, i + 1)
+            cert = parsers.parse_pem_body(body)
+            if cert is None:
+                unreadable.append((shown, "could not be decoded"))
+            else:
+                certs.append((shown, cert))
+    return certificate_verdict(key, certs, unreadable, v.get("now") or time.time())
 
 
 def host_collection(host):
