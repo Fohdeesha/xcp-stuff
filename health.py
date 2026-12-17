@@ -10320,6 +10320,10 @@ def collect_xoa():
         registered = re.search(r"registered:\s*(true|false)", reg)
         data["registration"] = m.group(2) if m else ""
         data["registered"] = (registered.group(1) == "true") if registered else None
+        # an appliance never registered answers an empty object, after the updater's 'ℹ'
+        # glyph (measured: "ℹ {}") - no 'registered' key at all, which is still a no
+        if "".join(c for c in reg if ord(c) < 128).strip() == "{}":
+            data["registered"] = False
 
     rc, manifest = _updater("raw-api-call", "getLocalManifest")
     version = ""

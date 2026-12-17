@@ -141,6 +141,15 @@ def test_util_inspect_quotes_are_read_whichever_it_picked(monkeypatch, answer, e
     assert email in lines["Registration"].text
 
 
+def test_a_never_registered_appliance_answers_an_empty_object(monkeypatch):
+    """Measured on an unregistered appliance: 'ℹ {}', no 'registered' key at all. It used
+    to read as an Unknown answer instead of Unregistered."""
+    lines = section(monkeypatch, healthy({
+        ("xoa-updater", "raw-api-call", "isRegistered"): (0, u"\nℹ {}\n", "")}))
+    assert lines["Registration"].status == result.FLAG
+    assert "Unregistered" in lines["Registration"].text
+
+
 def test_registered_without_a_readable_email_is_still_registered(monkeypatch):
     lines = section(monkeypatch, healthy({
         ("xoa-updater", "raw-api-call", "isRegistered"): (0, "{ registered: true }\n", "")}))
