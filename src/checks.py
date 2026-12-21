@@ -2113,10 +2113,50 @@ def xostor_faulty_resources(pool):
     if not header:
         return unknown("XOSTOR Faulty Resources",
                        "Unknown (no table in 'linstor r l --faulty' output)")
-    if rows:
-        return flag("XOSTOR Faulty Resources", "Yes, See Below").with_detail(
-            "---xostor faulty resources---", f.value)
-    return ok("XOSTOR Faulty Resources", "No")
+    if not rows:
+        return ok("XOSTOR Faulty Resources", "No")
+    text, detail = "Yes, See Below", f.value.rstrip("\n")
+    full = pool.fact("linstor_resources")
+    lost = _linstor_no_uptodate(full.value) if full.ok else None
+    if lost is None:
+        why = full.error if not full.ok else "no ResourceName/Node/State columns in 'linstor r l' output"
+        text = "Yes, See Below (could not check for resources with no UpToDate copy)"
+        detail += "\n\nResources with no UpToDate copy: not checked (%s)" % why
+    elif lost:
+        text = "Yes - %s With No UpToDate Copy, See Below" % _plural(len(lost), "Resource")
+        detail += "\n\nResources with no UpToDate copy anywhere (every replica below):"
+        for name, replicas in lost:
+            detail += "\n  %s\n%s" % (name, "\n".join(
+                "    %s: %s" % (node, state) for node, state in replicas))
+    return flag("XOSTOR Faulty Resources", text).with_detail(
+        "---xostor faulty resources---", detail)
+
+
+def _linstor_no_uptodate(text):
+    """[(resource, [(node, state), ...]), ...] for every resource in a full 'linstor r l'
+    whose rows hold no UpToDate disk - every copy lost, Diskless, a TieBreaker or out of
+    reach - in table order. None when the table has no ResourceName/Node/State columns:
+    an unreadable table names no resource, and must not read as 'none lost'.
+
+    The State cell is the disk state, with flags after a comma ('Diskless, SkipDisk (R)');
+    only its first word decides.
+    """
+    header, rows = _linstor_table(text)
+    if not all(col in header for col in ("ResourceName", "Node", "State")):
+        return None
+    rc, nc, sc = (header.index(c) for c in ("ResourceName", "Node", "State"))
+    by_res = {}
+    order = []
+    for row in rows:
+        if len(row) <= max(rc, nc, sc) or not row[rc]:
+            continue
+        if row[rc] not in by_res:
+            by_res[row[rc]] = []
+            order.append(row[rc])
+        by_res[row[rc]].append((row[nc], row[sc]))
+    return [(name, by_res[name]) for name in order
+            if not any(state.split(",")[0].strip() == "UpToDate"
+                       for _node, state in by_res[name])]
 
 
 def xostor_nodes(pool):

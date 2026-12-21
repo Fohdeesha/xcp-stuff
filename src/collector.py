@@ -2849,7 +2849,13 @@ def collect_pool(spec, self_uuid):
         controllers = spec.get("controllers") or []
         nodes_r = _linstor(controllers, ["n", "l"])
         out["linstor_nodes"] = nodes_r
-        out["linstor_faulty"] = _linstor(controllers, ["r", "l", "--faulty"])
+        faulty_r = _linstor(controllers, ["r", "l", "--faulty"])
+        out["linstor_faulty"] = faulty_r
+        if faulty_r["ok"] and linstor_table_column(faulty_r["value"], "ResourceName"):
+            # only once something is faulty: whether any resource has lost its last
+            # UpToDate copy takes every row of every resource, and the faulty listing
+            # leaves out the healthy-looking ones (a plain Diskless client) that decide it
+            out["linstor_resources"] = _linstor(controllers, ["r", "l"])
         out["linstor_controller"] = _linstor(controllers, ["c", "which"])
         if not nodes_r["ok"]:
             out["linstor_pref_nics"] = err("could not list linstor nodes")
