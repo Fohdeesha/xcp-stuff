@@ -57,7 +57,7 @@ import xmlrpc.client
 # ======================================================================================
 # --- config ----------------------------------------------------------------------------
 
-SCRIPT_VERSION = "3.34"
+SCRIPT_VERSION = "3.35"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -409,6 +409,13 @@ CERT_FILES = [                   # (path on every host, what it is), read by TLS
 CERT_CA_DIR = "/etc/stunnel/certs"   # CA certificates installed with pool-install-ca-certificate
 XOA_CERT_TIMEOUT = 5             # seconds for the TLS handshake with one of xo-server's ports
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
+# XOSTOR Node Free Space: one node's share of a LINSTOR storage pool ('linstor sp l') is
+# what a new replica placed there, or a thin volume growing there, draws on - the SR's
+# overall physical-utilisation can look fine while one node is full and its volumes stall
+XOSTOR_SP_MIN_FREE_PCT = 10      # a node with less than this % of its pool free is flagged
+XOSTOR_SP_MAX_SPREAD_PCT = 20    # used % of the fullest node minus that of the emptiest,
+                                 # in points, past which the pool reads as unbalanced...
+XOSTOR_SP_SPREAD_MIN_USED_PCT = 50   # ...once the fullest node is at least this % used
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
 DMESG_ROLLUP_MIN = 3             # consecutive copies of one dmesg message folded into a
@@ -5636,6 +5643,7 @@ def collect_pool(spec, self_uuid):
             # UpToDate copy takes every row of every resource, and the faulty listing
             # leaves out the healthy-looking ones (a plain Diskless client) that decide it
             out["linstor_resources"] = _linstor(controllers, ["r", "l"])
+        out["linstor_storage_pools"] = _linstor(controllers, ["sp", "l"])
         out["linstor_controller"] = _linstor(controllers, ["c", "which"])
         if not nodes_r["ok"]:
             out["linstor_pref_nics"] = err("could not list linstor nodes")
@@ -9676,6 +9684,118 @@ def xostor_nodes(pool):
     return ok("XOSTOR Faulty Nodes", "No")
 
 
+_LINSTOR_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]i)?B$")
+_LINSTOR_SIZE_UNITS = {None: 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30,
+                       "Ti": 1 << 40, "Pi": 1 << 50, "Ei": 1 << 60}
+
+
+def _linstor_size(cell):
+    """Bytes in a linstor size cell ('1.79 GiB', '0 KiB', '17.47 TiB'); None otherwise."""
+    m = _LINSTOR_SIZE_RE.match(cell.strip())
+    if not m:
+        return None
+    return float(m.group(1)) * _LINSTOR_SIZE_UNITS[m.group(2)]
+
+
+def _linstor_storage_pools(text):
+    """{pool: [(node, free_bytes, total_bytes, free_cell, total_cell), ...]} out of
+    'linstor sp l', in table order, leaving out diskless pools (they hold no data). A row
+    whose sizes cannot be read keeps None for both numbers, so it is said rather than lost.
+    None when the table has no StoragePool/Node/FreeCapacity/TotalCapacity columns."""
+    header, rows = _linstor_table(text)
+    cols = ("StoragePool", "Node", "FreeCapacity", "TotalCapacity")
+    if not all(c in header for c in cols):
+        return None
+    pc, nc, fc, tc = (header.index(c) for c in cols)
+    dc = header.index("Driver") if "Driver" in header else None
+    out = {}
+    for row in rows:
+        if len(row) <= max(pc, nc, fc, tc) or not row[pc] or not row[nc]:
+            continue
+        if (dc is not None and dc < len(row) and row[dc] == "DISKLESS") or (
+                dc is None and not row[fc] and not row[tc]):
+            continue
+        free, total = _linstor_size(row[fc]), _linstor_size(row[tc])
+        if free is None or not total:
+            free = total = None
+        out.setdefault(row[pc], []).append((row[nc], free, total, row[fc], row[tc]))
+    return out
+
+
+def xostor_node_free_space(pool):
+    """Per node, the free space of each LINSTOR storage pool ('linstor sp l').
+
+    Two findings. A node under XOSTOR_SP_MIN_FREE_PCT free: a thin volume growing there,
+    or a replica placed there, runs it out while the SR's pool-wide figure still looks
+    fine. And a pool whose nodes are far apart in how full they are (used % of the
+    fullest minus that of the emptiest over XOSTOR_SP_MAX_SPREAD_PCT points, once the
+    fullest is at least XOSTOR_SP_SPREAD_MIN_USED_PCT used): placement keeps landing on
+    the same nodes, and they will be the first to fill.
+    """
+    label = "XOSTOR Node Free Space"
+    f = pool.fact("linstor_storage_pools")
+    if not f.ok:
+        return _linstor_unknown(label, f)
+    pools = _linstor_storage_pools(f.value)
+    if pools is None:
+        return unknown(label, "Unknown (no StoragePool/Node/FreeCapacity/TotalCapacity "
+                              "columns in 'linstor sp l' output)")
+    if not pools:
+        return unknown(label, "Unknown (no diskful storage pool in 'linstor sp l' output)")
+    many = len(pools) > 1
+    low, spread, unread, lines = [], [], [], []
+    for name, nodes in pools.items():
+        lines.append("%s:" % name)
+        width = max(len(node) for node, *_rest in nodes)
+        used_pcts = []
+        for node, free, total, free_cell, total_cell in nodes:
+            who = "%s (%s)" % (node, name) if many else node
+            if free is None:
+                unread.append(who)
+                lines.append("  %-*s  free '%s' of '%s' - not readable"
+                             % (width, node, free_cell, total_cell))
+                continue
+            free_pct = 100.0 * free / total
+            used_pcts.append((100.0 - free_pct, node))
+            mark = ""
+            if free_pct < config.XOSTOR_SP_MIN_FREE_PCT:
+                low.append((free_pct, who))
+                mark = "  <-- low"
+            lines.append("  %-*s  %10s free of %10s  %5.1f%% free  %5.1f%% used%s"
+                         % (width, node, free_cell, total_cell, free_pct,
+                            100.0 - free_pct, mark))
+        if len(used_pcts) > 1:
+            hi, lo = max(used_pcts), min(used_pcts)
+            if (hi[0] - lo[0] > config.XOSTOR_SP_MAX_SPREAD_PCT
+                    and hi[0] >= config.XOSTOR_SP_SPREAD_MIN_USED_PCT):
+                spread.append((name, hi, lo))
+                lines.append("  unbalanced: %s %.1f%% used, %s %.1f%% used (%.1f points apart)"
+                             % (hi[1], hi[0], lo[1], lo[0], hi[0] - lo[0]))
+    detail = "\n".join(lines)
+    parts = []
+    if low:
+        low.sort()
+        if len(low) == 1:
+            parts.append("%s Has %.1f%% Free" % (low[0][1], low[0][0]))
+        else:
+            parts.append("%s Under %d%% Free" % (_plural(len(low), "Node"),
+                                                 config.XOSTOR_SP_MIN_FREE_PCT))
+    for name, hi, lo in spread:
+        parts.append("Unbalanced%s (%.0f%%-%.0f%% Used)"
+                     % (" " + name if many else "", lo[0], hi[0]))
+    if parts:
+        text = "%s, See Below" % "; ".join(parts)
+        if unread:
+            text += " (%s not readable)" % _plural(len(unread), "node")
+        return flag(label, text).with_detail("---xostor node free space---", detail)
+    if unread:
+        return unknown(label, "Unknown (free space not readable for %s), See Below"
+                       % ", ".join(unread)).with_detail("---xostor node free space---", detail)
+    lowest = min((100.0 * free / total, node) for nodes in pools.values()
+                 for node, free, total, _f, _t in nodes)
+    return ok(label, "OK - Lowest %.1f%% Free (%s)" % lowest)
+
+
 def _linstor_node_addresses(text):
     """{address: node} out of the Addresses column of 'linstor n l'.
 
@@ -12504,6 +12624,7 @@ def pool_status_section(run, rep):
                       config.POOL_RUN.get("xostor_missing_devices", True))
         rep.check("XOSTOR Faulty Resources", checks.xostor_faulty_resources, run.pool)
         rep.check("XOSTOR Faulty Nodes", checks.xostor_nodes, run.pool)
+        rep.check("XOSTOR Node Free Space", checks.xostor_node_free_space, run.pool)
         rep.check("XOSTOR Controller IP", checks.xostor_controller, run.pool, run.host_names)
         rep.check("XOSTOR PrefNic", checks.xostor_pref_nic, run.pool)
         rep.check("XOSTOR QCOW2 VDIs", checks.xostor_qcow2, run.pool)
@@ -13024,7 +13145,7 @@ def _module(name, exported):
     return module
 
 
-config = _module('config', ['CERT_CA_DIR', 'CERT_EXPIRY_WARN_DAYS', 'CERT_FILES', 'COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CERT_TIMEOUT', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
+config = _module('config', ['CERT_CA_DIR', 'CERT_EXPIRY_WARN_DAYS', 'CERT_FILES', 'COREDUMP_DIR', 'COREDUMP_MAX_LINES', 'CRASH_IGNORE_FILE', 'DMESG_IGNORE_RULES', 'DMESG_ISSUE_PHRASES', 'DMESG_ISSUE_WORDS', 'DMESG_MAX_LINES', 'DMESG_ROLLUP_MIN', 'DOM0_MAX_USED', 'DOM0_MEM_USED_MAX_PCT', 'FAILED_UNITS_IGNORE', 'LEAF_COALESCE_BUSY_VDI_OPS', 'LEAF_COALESCE_BUSY_VM_OPS', 'LEAF_COALESCE_MAX_LINES', 'LOCAL_CMD_TIMEOUT', 'LOG_ERROR_CONTEXT', 'LOG_ERROR_FILES', 'LOG_ERROR_IGNORE_RULES', 'LOG_ERROR_PHRASES', 'LUN_CHANGE_FILES', 'LUN_CHANGE_PHRASES', 'MAX_PARALLEL_HOSTS', 'MOUNT_PROBE_RESERVE', 'MOUNT_PROBE_TIMEOUT', 'MOUNT_STALL_FILES', 'MOUNT_STALL_PHRASES', 'MTU_DMESG_KEYWORDS', 'MULTIPATH_EVENT_FILES', 'MULTIPATH_EVENT_PHRASES', 'MULTIPATH_MAX_LINES', 'MULTIPATH_OK_CHK_STATES', 'MULTIPATH_OK_DEV_STATES', 'MULTIPATH_OK_DM_STATES', 'MULTIPATH_RECHECK_DELAY', 'MULTIPATH_STANDBY_CHK_STATES', 'MULTIPATH_TRANSIENT_CHK_STATES', 'NETWORK_FS_TYPES', 'OOM_PHRASE', 'PKG_DIFF_MAX_LINES', 'POOL_ASK_STUCK_MAX', 'POOL_RUN', 'PROGRESS_INTERVAL', 'RAM_MATCH_TOLERANCE_MB', 'REMOTE_CMD_TIMEOUT', 'RO_FS_DMESG', 'RO_FS_EXTRA', 'RO_FS_NATIVE_RO', 'RO_FS_SR_DIRS', 'RUN_CMD_TIMEOUT', 'SCRIPT_VERSION', 'SSH_TIMEOUT', 'STATIC_VDIS_UNIT', 'STUCK_MAX_LINES', 'STUCK_MIN_AGE', 'STUCK_RECHECK_DELAY', 'STUCK_SAMPLES', 'TASK_PENDING_MAX_HOURS', 'TIME_SYNC_ALLOWANCE_SECS', 'UPDATE_MIRROR_BUDGET', 'UPDATE_MIRROR_MAX_PROBES', 'UPDATE_MIRROR_REDIRECTOR', 'UPDATE_MIRROR_TIMEOUT', 'WINDOWS_MAX_LINES', 'WINDOWS_PLATFORM_KEYS', 'XOA_CERT_TIMEOUT', 'XOA_CHECK_TIMEOUT', 'XOA_STOCK_PLUGINS', 'XOSTOR_MIN_RAM_GB', 'XOSTOR_PACKAGES', 'XOSTOR_QCOW2_MAX_LINES', 'XOSTOR_SP_MAX_SPREAD_PCT', 'XOSTOR_SP_MIN_FREE_PCT', 'XOSTOR_SP_SPREAD_MIN_USED_PCT', 'XOSTOR_VG', 'XO_DNS_TIMEOUT', 'XO_HEAP_MIN_MB', 'XO_HEAP_TARGET_PCT', 'XO_PLUGIN_LOOKUP_PATHS', 'XO_PLUGIN_PREFIX', 'XO_PLUGIN_SCOPE_DIR', 'XO_PLUGIN_SCOPE_PREFIX', 'XO_PLUGIN_STOCK_DIR', 'XO_PROXY_TIMEOUT', 'XO_PROXY_UP_TO_DATE_STATES', 'XO_PROXY_XAPI_TIMEOUT', 'XO_REDIS_TIMEOUT', 'XS_UPDATES_MAX_LINES', 'XS_UPDATE_SYNC_MAX_DAYS'])
 colors = _module('colors', ['CYAN', 'GREEN', 'RESET', 'YELLOW', 'cyan', 'green', 'init', 'strip_ansi', 'yellow'])
 result = _module('result', ['FLAG', 'Fact', 'INFO', 'Line', 'MISSING', 'OK', 'UNKNOWN', 'flag', 'guard', 'info', 'ok', 'pinned', 'raw', 'unknown', 'wrap'])
 parsers = _module('parsers', ['BOND_MEMBER', 'BOND_NOT_MEMBER', 'BOND_NO_PIFS', 'GC_SR_SWITCHES', 'MP_HELP_MARKER', 'SKIP_FILESYSTEMS', 'SR_ATTACH_SKIP_TYPES', 'TASK_COMPLETED', '_DIFF_KINDS', '_HEAP_FLAG_RE', '_LINK_RE', '_LOOSE_URL_RE', '_MANIFEST_PKG_RE', '_MOUNT_FIELD_ESCAPES', '_MTU_RE', '_OID_CN', '_PARAM_RE', '_POWER_STATES', '_PREMIUM_SUFFIX', '_SCHEME_RE', '_SMART_KEYS', '_TS_RE', '_XO_URL_RE', '_cidr_range', '_der_children', '_der_common_name', '_der_element', '_der_time', '_ids_among', '_ignore_rules', '_int_or_none', '_job_has_vm', '_mp_unmapped', '_normalise', '_prefer_nbd', '_word_re', '_xe_map', 'backup_runners', 'cap_lines', 'classify_multipath_path', 'classify_xo_plugins', 'context_block', 'dmesg_issue_lines', 'duplicate_addresses', 'find_mtu_keywords', 'find_phrase_lines', 'format_age', 'has_overlapping_subnets', 'has_url_scheme', 'host_records_from_state_db', 'http_proxy_address', 'ip_literal', 'job_field', 'job_touches_pool', 'leading_version', 'leaf_coalesce_srs', 'leaf_coalesce_vdis', 'loopback_for', 'manifest_diff', 'manifest_diff_summary', 'manifest_packages', 'manifest_plugin_names', 'manifest_versions', 'mount_field', 'mount_table', 'multipath_summary', 'multipathd_alive', 'nbd_networks', 'node_heap_flag', 'parse_bond_slave_of', 'parse_df', 'parse_dm_multipath_maps', 'parse_dns_gw_pifs', 'parse_failed_units', 'parse_host_list', 'parse_ip_addrs', 'parse_ipv4_addrs', 'parse_lacp', 'parse_link_mtus', 'parse_lvm_backup_pvs', 'parse_mem_total_mb', 'parse_meminfo', 'parse_multipath_maps', 'parse_multipath_paths', 'parse_other_config', 'parse_pem_body', 'parse_pending_tasks', 'parse_pool_conf', 'parse_pvs', 'parse_sr_attachment', 'parse_timedatectl', 'parse_x509', 'parse_xe_records', 'plugin_block', 'pool_member_addresses', 'proc_net_listeners', 'pv_missing', 'read_only_mounts', 'rollup_repeats', 'round_1dp', 'split_host_port', 'split_timestamp', 'static_vdis_failure_moot', 'truncate_block', 'unit_display', 'unit_ignored', 'windows_vm_findings', 'xapi_utc', 'xe_ops', 'xo_pattern_match', 'xo_server_address', 'xo_simple_ids', 'xo_value_match', 'xostor_nbd_jobs', 'xostor_vms'])
@@ -13033,7 +13154,7 @@ collectorsrc = _module('collectorsrc', ['EMBEDDED', 'collector_source'])
 transport = _module('transport', ['ASKPASS_ENV', 'ASKPASS_SCRIPT', 'AUTH_ASKPASS', 'AUTH_SSHPASS', 'BEGIN_MARKER', 'CONTROL_NAME', 'CollectError', 'END_MARKER', 'SOCKET_PATH_MAX', 'TERM_GRACE', 'TIMED_OUT', 'TimedOut', 'Transport', '_DEBUG_LOCK', '_LIVE', '_LIVE_LOCK', '_REMOTE_LAUNCH', '_REMOTE_LAUNCH_PINNED', '_STOPPING', '_group_alive', '_mark_incomplete', '_remote_launch', '_signal_group', '_stop_groups', 'cleanup_work_dir', 'close_masters', 'control_options', 'debug', 'have', 'is_timeout', 'kill_all_children', 'make_work_dir', 'run_local_cmd', 'sshpass_present', 'which', 'write_askpass'])
 xoredis = _module('xoredis', ['DEFAULT_ADDR', 'ENCRYPTION_PREFIX', 'IDS_KEY', 'PLUGIN_IDS_KEY', 'PLUGIN_RECORD_PREFIX', 'RECORD_PREFIX', 'RedisError', '_config_dirs', '_config_files', '_encode', '_fetch', '_fetch_autoload', '_fetch_collection', '_flatten', '_mentions_redis', '_read_reply', 'read_plugin_autoload', 'read_records', 'read_server_records'])
 xodb = _module('xodb', ['QUOTES', 'SELECT_NONE', 'SELECT_NO_MATCH', 'SELECT_OK', 'SELECT_QUIT', 'SELECT_UNREADABLE', 'Server', '_ALL_SERVERS', '_CACHE_LOCK', '_CLDR_PUNCT', '_COLLECTIONS', '_ESCAPE_RE', '_FOLD', '_INSPECT_CUT', '_KEY_RE', '_READ_ERROR', '_RECORDS_HEADER', '_RESOLVED', '_SIMPLE_ESCAPES', '_describe_failure', '_ls', '_read_servers', '_resolve', '_same_address', '_sort_key', 'all_servers', 'backup_routes', 'clean', 'collection', 'db_address', 'enabled_server_for', 'enabled_servers', 'have_xo_server_db', 'match_record', 'password_for', 'pool_name_for_host', 'read_error', 'record_password', 'record_user', 'reset_cache', 'scan_records', 'select_pool', 'server_for_host', 'unescape'])
-checks = _module('checks', ['NBD_XOSTOR_RISK', '_CERT_ROLES', '_backup_moved_elsewhere', '_cert_date', '_cert_days', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_no_uptodate', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'certificate_verdict', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'tls_certificates', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
+checks = _module('checks', ['NBD_XOSTOR_RISK', '_CERT_ROLES', '_LINSTOR_SIZE_RE', '_LINSTOR_SIZE_UNITS', '_backup_moved_elsewhere', '_cert_date', '_cert_days', '_dmesg_phrase_blocks', '_drbd_stale', '_first_line', '_ha_statefile_sr_text', '_linstor_column', '_linstor_has_rows', '_linstor_no_uptodate', '_linstor_node_addresses', '_linstor_node_offline', '_linstor_size', '_linstor_storage_pools', '_linstor_table', '_linstor_unknown', '_maps', '_missing_patches_xs', '_mount_detail', '_multipath_detail', '_multipath_read', '_network_line', '_plural', '_pool_conf_target', '_pool_roles_detail', '_pool_rollup', '_render_scan_blocks', '_ro_detail', '_ro_name', '_scan_result', '_stuck_detail', '_stuck_what', '_url_host_of', '_xostor_signature', 'backup_network', 'certificate_verdict', 'coredumps', 'crash_logs', 'dmesg_block', 'dmesg_content', 'dmesg_content_of', 'dns_gw_non_mgmt_pifs', 'dom0_disk_usage', 'dom0_memory', 'dom0_ram_allocations', 'duplicate_ips', 'duplicate_ips_across_hosts', 'failed_units', 'ha_enabled', 'host_collection', 'host_enabled', 'hypervisor_version', 'lacp', 'last_booted', 'last_patched', 'leaf_coalesce_disabled', 'log_errors', 'long_running_tasks', 'lun_assignments', 'migration_compression', 'migration_network', 'missing_patches', 'mount_stalls', 'mtu_issues', 'multipath_events', 'multipath_health', 'multipath_path_counts', 'multipathing', 'network_mounts', 'ntp', 'oom_events', 'overlapping_subnets', 'pending_reboot_pool', 'pool_host_list', 'pool_roles', 'pool_time_sync', 'read_only_filesystems', 'rebooted_after_updates', 'silly_mtus', 'smapi_hidden_leaves', 'sr_attachment', 'stuck_processes', 'tap_status', 'task_timeout_override', 'tls_certificates', 'update_mirror_access', 'update_mirror_access_pool', 'vlan0', 'windows_vms_not_optimized', 'xapi_status', 'xostor_controller', 'xostor_faulty_resources', 'xostor_in_use', 'xostor_missing_devices', 'xostor_missing_devices_pool', 'xostor_nbd_backups', 'xostor_node_free_space', 'xostor_nodes', 'xostor_pref_nic', 'xostor_qcow2', 'xostor_ram', 'xostor_version_consistency', 'xostor_versions', 'yum_patch_level'])
 xoproxy = _module('xoproxy', ['KEY', 'XapiError', '_Failure', '_HTTP_MARK', '_IPV4_KEY', '_IPV6_KEY', '_NOT_XAPI', '_Transport', '_curl_quoted', '_describe', '_endpoint', '_read_vms', '_short', '_value', '_xapi_lookup', 'call_proxy', 'check_proxies', 'find_vms', 'line', 'proxy_version', 'updater_verdict', 'url_host', 'vm_ip_from_networks'])
 xoa = _module('xoa', ['UPDATER_STATUS_OK_RCS', '_CHANNEL_SWITCH', '_HEAP_PROBE', '_call_failure', '_dmesg', '_first_token', '_meminfo', '_os_release', '_os_version', '_peer_certificate', '_plugin_autoload', '_plugin_scan_targets', '_plugin_version', '_plugins_line', '_service_state', '_updater', '_xo_server_heap', '_xo_server_listeners', '_xo_server_pid', 'certificate_line', 'collect_xoa', 'debian_version_ok', 'heap_limit_line', 'ip_addrs', 'lines', 'ping_silent', 'running_as_root', 'scan_plugins', 'updater_channel'])
 report = _module('report', ['Report', '_as_entry'])

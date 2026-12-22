@@ -1039,6 +1039,7 @@ def pool_status_section(run, rep):
                       config.POOL_RUN.get("xostor_missing_devices", True))
         rep.check("XOSTOR Faulty Resources", checks.xostor_faulty_resources, run.pool)
         rep.check("XOSTOR Faulty Nodes", checks.xostor_nodes, run.pool)
+        rep.check("XOSTOR Node Free Space", checks.xostor_node_free_space, run.pool)
         rep.check("XOSTOR Controller IP", checks.xostor_controller, run.pool, run.host_names)
         rep.check("XOSTOR PrefNic", checks.xostor_pref_nic, run.pool)
         rep.check("XOSTOR QCOW2 VDIs", checks.xostor_qcow2, run.pool)

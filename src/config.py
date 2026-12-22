@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Every threshold, list and toggle, in one place. Same names and values as health.sh."""
 
-SCRIPT_VERSION = "3.34"
+SCRIPT_VERSION = "3.35"
 
 SSH_TIMEOUT = 45                 # ssh connect timeout, seconds
 REMOTE_CMD_TIMEOUT = 300         # max seconds one collector run may take on a host
@@ -353,6 +353,13 @@ CERT_FILES = [                   # (path on every host, what it is), read by TLS
 CERT_CA_DIR = "/etc/stunnel/certs"   # CA certificates installed with pool-install-ca-certificate
 XOA_CERT_TIMEOUT = 5             # seconds for the TLS handshake with one of xo-server's ports
 XOSTOR_VG = "linstor_group"      # the LVM volume group XOSTOR builds its storage pool on
+# XOSTOR Node Free Space: one node's share of a LINSTOR storage pool ('linstor sp l') is
+# what a new replica placed there, or a thin volume growing there, draws on - the SR's
+# overall physical-utilisation can look fine while one node is full and its volumes stall
+XOSTOR_SP_MIN_FREE_PCT = 10      # a node with less than this % of its pool free is flagged
+XOSTOR_SP_MAX_SPREAD_PCT = 20    # used % of the fullest node minus that of the emptiest,
+                                 # in points, past which the pool reads as unbalanced...
+XOSTOR_SP_SPREAD_MIN_USED_PCT = 50   # ...once the fullest node is at least this % used
 DMESG_MAX_LINES = 80             # lines of a dmesg detail block (Dmesg Content, OOM Events);
                                  # the newest are kept, and the rollup runs first
 DMESG_ROLLUP_MIN = 3             # consecutive copies of one dmesg message folded into a

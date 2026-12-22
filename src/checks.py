@@ -2176,6 +2176,118 @@ def xostor_nodes(pool):
     return ok("XOSTOR Faulty Nodes", "No")
 
 
+_LINSTOR_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]i)?B$")
+_LINSTOR_SIZE_UNITS = {None: 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30,
+                       "Ti": 1 << 40, "Pi": 1 << 50, "Ei": 1 << 60}
+
+
+def _linstor_size(cell):
+    """Bytes in a linstor size cell ('1.79 GiB', '0 KiB', '17.47 TiB'); None otherwise."""
+    m = _LINSTOR_SIZE_RE.match(cell.strip())
+    if not m:
+        return None
+    return float(m.group(1)) * _LINSTOR_SIZE_UNITS[m.group(2)]
+
+
+def _linstor_storage_pools(text):
+    """{pool: [(node, free_bytes, total_bytes, free_cell, total_cell), ...]} out of
+    'linstor sp l', in table order, leaving out diskless pools (they hold no data). A row
+    whose sizes cannot be read keeps None for both numbers, so it is said rather than lost.
+    None when the table has no StoragePool/Node/FreeCapacity/TotalCapacity columns."""
+    header, rows = _linstor_table(text)
+    cols = ("StoragePool", "Node", "FreeCapacity", "TotalCapacity")
+    if not all(c in header for c in cols):
+        return None
+    pc, nc, fc, tc = (header.index(c) for c in cols)
+    dc = header.index("Driver") if "Driver" in header else None
+    out = {}
+    for row in rows:
+        if len(row) <= max(pc, nc, fc, tc) or not row[pc] or not row[nc]:
+            continue
+        if (dc is not None and dc < len(row) and row[dc] == "DISKLESS") or (
+                dc is None and not row[fc] and not row[tc]):
+            continue
+        free, total = _linstor_size(row[fc]), _linstor_size(row[tc])
+        if free is None or not total:
+            free = total = None
+        out.setdefault(row[pc], []).append((row[nc], free, total, row[fc], row[tc]))
+    return out
+
+
+def xostor_node_free_space(pool):
+    """Per node, the free space of each LINSTOR storage pool ('linstor sp l').
+
+    Two findings. A node under XOSTOR_SP_MIN_FREE_PCT free: a thin volume growing there,
+    or a replica placed there, runs it out while the SR's pool-wide figure still looks
+    fine. And a pool whose nodes are far apart in how full they are (used % of the
+    fullest minus that of the emptiest over XOSTOR_SP_MAX_SPREAD_PCT points, once the
+    fullest is at least XOSTOR_SP_SPREAD_MIN_USED_PCT used): placement keeps landing on
+    the same nodes, and they will be the first to fill.
+    """
+    label = "XOSTOR Node Free Space"
+    f = pool.fact("linstor_storage_pools")
+    if not f.ok:
+        return _linstor_unknown(label, f)
+    pools = _linstor_storage_pools(f.value)
+    if pools is None:
+        return unknown(label, "Unknown (no StoragePool/Node/FreeCapacity/TotalCapacity "
+                              "columns in 'linstor sp l' output)")
+    if not pools:
+        return unknown(label, "Unknown (no diskful storage pool in 'linstor sp l' output)")
+    many = len(pools) > 1
+    low, spread, unread, lines = [], [], [], []
+    for name, nodes in pools.items():
+        lines.append("%s:" % name)
+        width = max(len(node) for node, *_rest in nodes)
+        used_pcts = []
+        for node, free, total, free_cell, total_cell in nodes:
+            who = "%s (%s)" % (node, name) if many else node
+            if free is None:
+                unread.append(who)
+                lines.append("  %-*s  free '%s' of '%s' - not readable"
+                             % (width, node, free_cell, total_cell))
+                continue
+            free_pct = 100.0 * free / total
+            used_pcts.append((100.0 - free_pct, node))
+            mark = ""
+            if free_pct < config.XOSTOR_SP_MIN_FREE_PCT:
+                low.append((free_pct, who))
+                mark = "  <-- low"
+            lines.append("  %-*s  %10s free of %10s  %5.1f%% free  %5.1f%% used%s"
+                         % (width, node, free_cell, total_cell, free_pct,
+                            100.0 - free_pct, mark))
+        if len(used_pcts) > 1:
+            hi, lo = max(used_pcts), min(used_pcts)
+            if (hi[0] - lo[0] > config.XOSTOR_SP_MAX_SPREAD_PCT
+                    and hi[0] >= config.XOSTOR_SP_SPREAD_MIN_USED_PCT):
+                spread.append((name, hi, lo))
+                lines.append("  unbalanced: %s %.1f%% used, %s %.1f%% used (%.1f points apart)"
+                             % (hi[1], hi[0], lo[1], lo[0], hi[0] - lo[0]))
+    detail = "\n".join(lines)
+    parts = []
+    if low:
+        low.sort()
+        if len(low) == 1:
+            parts.append("%s Has %.1f%% Free" % (low[0][1], low[0][0]))
+        else:
+            parts.append("%s Under %d%% Free" % (_plural(len(low), "Node"),
+                                                 config.XOSTOR_SP_MIN_FREE_PCT))
+    for name, hi, lo in spread:
+        parts.append("Unbalanced%s (%.0f%%-%.0f%% Used)"
+                     % (" " + name if many else "", lo[0], hi[0]))
+    if parts:
+        text = "%s, See Below" % "; ".join(parts)
+        if unread:
+            text += " (%s not readable)" % _plural(len(unread), "node")
+        return flag(label, text).with_detail("---xostor node free space---", detail)
+    if unread:
+        return unknown(label, "Unknown (free space not readable for %s), See Below"
+                       % ", ".join(unread)).with_detail("---xostor node free space---", detail)
+    lowest = min((100.0 * free / total, node) for nodes in pools.values()
+                 for node, free, total, _f, _t in nodes)
+    return ok(label, "OK - Lowest %.1f%% Free (%s)" % lowest)
+
+
 def _linstor_node_addresses(text):
     """{address: node} out of the Addresses column of 'linstor n l'.
 
