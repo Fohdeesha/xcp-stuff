@@ -2856,6 +2856,7 @@ def collect_pool(spec, self_uuid):
             # UpToDate copy takes every row of every resource, and the faulty listing
             # leaves out the healthy-looking ones (a plain Diskless client) that decide it
             out["linstor_resources"] = _linstor(controllers, ["r", "l"])
+        out["linstor_storage_pools"] = _linstor(controllers, ["sp", "l"])
         out["linstor_controller"] = _linstor(controllers, ["c", "which"])
         if not nodes_r["ok"]:
             out["linstor_pref_nics"] = err("could not list linstor nodes")
