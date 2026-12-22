@@ -34,7 +34,7 @@ THIN = "| xcp-sr-linstor_group_thin_device | %s | LVM_THIN | linstor_group/thin_
 
 
 def table(*nodes):
-    rows = "".join(DISKLESS % n for n, _f in nodes)
+    rows = "".join(DISKLESS % n for n, _ in nodes)
     rows += "".join(THIN % (n, free, "17.47 TiB") for n, free in nodes)
     return HEAD + rows + FOOT
 
@@ -55,8 +55,9 @@ def test_sizes():
 
 def test_diskless_pools_are_left_out():
     pools = checks._linstor_storage_pools(UNEVEN)
+    assert pools is not None
     assert list(pools) == ["xcp-sr-linstor_group_thin_device"]
-    assert [n for n, *_r in pools["xcp-sr-linstor_group_thin_device"]] == [
+    assert [row[0] for row in pools["xcp-sr-linstor_group_thin_device"]] == [
         "xcp01", "xcp02", "xcp03", "xcp04", "xcp05", "xcp06"]
 
 
@@ -64,6 +65,7 @@ def test_full_nodes_are_flagged():
     line = checks.xostor_node_free_space(pool(linstor_storage_pools=fact(FULL)))
     assert line.status == FLAG
     assert "5 Nodes Under 10% Free" in line.text
+    assert line.detail_text is not None
     assert "xcp02" in line.detail_text and "<-- low" in line.detail_text
 
 
@@ -72,6 +74,7 @@ def test_one_low_node_and_an_unbalanced_pool():
     assert line.status == FLAG
     assert "2 Nodes Under 10% Free" in line.text      # xcp04 6.3%, xcp02 9.6%
     assert "Unbalanced (62%-94% Used)" in line.text
+    assert line.detail_text is not None
     assert "unbalanced: xcp04 93.7% used, xcp06 62.3% used" in line.detail_text
 
 
@@ -109,12 +112,12 @@ def test_unreadable_answers_are_unknown():
 def test_the_storage_pools_are_collected(monkeypatch):
     asked = []
 
-    def fake(controllers, args, timeout=None):
+    def fake(_controllers, args, **_kwargs):
         asked.append(list(args))
         return collector.fact(UNEVEN) if args == ["sp", "l"] else collector.err("not stubbed")
 
     monkeypatch.setattr(collector, "xe", FakeXe({"pool-list": (1, ""), "sr-list": (0, "sr-1")}))
-    monkeypatch.setattr(collector, "_qcow2_vdis", lambda uuids, cap: (collector.fact([]), 0))
+    monkeypatch.setattr(collector, "_qcow2_vdis", lambda *_: (collector.fact([]), 0))
     monkeypatch.setattr(collector, "_linstor", fake)
     out = collector.collect_pool({}, "")
     assert ["sp", "l"] in asked
