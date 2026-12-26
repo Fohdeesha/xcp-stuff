@@ -34,7 +34,7 @@ import unicodedata
 import xml.parsers.expat
 import zlib
 
-VERSION = '2.25'
+VERSION = '2.26'
 PYTHON = sys.version.split()[0]
 PROG = 'storage-state-fixer'
 STORAGE_DB = '/var/run/nonpersistent/xapi/storage.db'
@@ -7224,7 +7224,7 @@ def end_taps(taps, domid):
             locks.append(sm_vdi_lock(t['vdi']))
             if locks[-1] is None:
                 why = 'SM holds the lock of that VDI: an SM operation on it is running'
-            elif row.get('path') != t['path'] or row.get('type') != 'vhd' or not close_state_ok(row.get('state')):
+            elif row.get('path') != t['path'] or row.get('type') != t['type'] or not close_state_ok(row.get('state')):
                 why = 'tap-ctl lists it as %s' % (row.get('raw') or 'nothing')
             else:
                 why = tap_identity(pid, t['start'], btime, t['minor']) or '; '.join((
@@ -10562,11 +10562,12 @@ def same_tap(pid, start_ticks):
 def stale_problems(pid, minor, args, fds):
     problems = []
     rows = [r for r in f_tapdisks() if r['pid'] == pid]
-    if not (len(rows) == 1 and rows[0]['minor'] == minor and rows[0].get('type') == 'vhd' and
+    if not (len(rows) == 1 and rows[0]['minor'] == minor and rows[0].get('type') == args.get('type') and
             rows[0].get('path') == args.get('path') and rows[0]['state'] is not None and
             not rows[0]['state'] & ~LOG_DROPPED):
-        problems.append('tap-ctl lists tapdisk pid %d as %s, not running on minor %d with vhd:%s'
-                        % (pid, '; '.join(r.get('raw') or '?' for r in rows) or 'nothing', minor, args.get('path')))
+        problems.append('tap-ctl lists tapdisk pid %d as %s, not running on minor %d with %s:%s'
+                        % (pid, '; '.join(r.get('raw') or '?' for r in rows) or 'nothing', minor, args.get('type'),
+                           args.get('path')))
     if not fds.get('images'):
         problems.append('it has no image open now')
     return problems + idle_problems(pid, minor, fds, args.get('writes'))
@@ -16862,10 +16863,20 @@ def lv_lost(a, hv, row, sr, vdi):
     mine = [(n, r) for n, r in sorted((devs or {}).items()) if numbers.get(r['dm']) in opened]
     if any(lv_vdi_of(n) == vdi and r['state'] == 'ok' for n, r in mine):
         return None, None
+    gone = [x for x in mine if lv_vdi_of(x[0]) == vdi and x[1]['state'] == 'orphan']
+    if gone and not why:
+        return 'gone', dev_text(*gone[0])
     odd = [x for x in mine if x[1]['state'] != 'ok']
     if why or not mine or odd and odd[0][1]['state'] == 'unknown':
-        return None, why or (dev_text(*odd[0]) if odd else 'which LV it has open was not read')
-    return dev_text(*odd[0]) if odd else 'it does not have the LV of the disk open', None
+        return 'unread', why or (dev_text(*odd[0]) if odd else 'which LV it has open was not read')
+    return 'moved', dev_text(*odd[0]) if odd else 'it does not have the LV of the disk open'
+
+
+def lv_deleted(a, hv, rows, sr, vdi):
+    names, (devs, why) = a.lvnames.get((hv.uuid, 'VG_XenStorage-' + sr)), lvm_devices(a, hv, sr)
+    return names is not None and devs is not None and not why and not any(vdi in n for n, attr in names) and \
+        all(r['state'] == 'orphan' for n, r in devs.items() if lv_vdi_of(n) == vdi) and \
+        all(lv_lost(a, hv, r, sr, vdi)[0] == 'gone' for r in rows)
 
 
 def used_since(a, hv, sr, vdi, row):
@@ -16907,13 +16918,16 @@ def tap_ending(a, hv, row, h, sr, vdi, vref):
     if typ != 'qcow2' or writes == 0:
         return 'clean', None
     wrote = 'it is paused and may have written to' if writes is None else 'it wrote to'
-    lost, unread = lv_lost(a, hv, row, sr, vdi) if hv.sr_type(sr) in LVM_SR_TYPES and not paused else (None, None)
-    if lost or unread:
-        return 'report' if lost else 'unread', (
+    lost, why = lv_lost(a, hv, row, sr, vdi) if hv.sr_type(sr) in LVM_SR_TYPES and not paused else (None, None)
+    if lost == 'gone':
+        return 'stale', ('it is ended with SIGKILL, not closed: its image was on %s. What it holds in memory belongs to '
+                         'nothing any more, and its close would write that to space another disk may have now' % why)
+    if lost:
+        return 'report' if lost == 'moved' else 'unread', (
             '%s its QCOW2 image, and its close writes its tables to the device it has open. %s' % (
                 wrote,
-                'That is not this disk\'s LV any more (%s), so this tool does not close it' % lost if lost else
-                'Whether that is still this disk\'s LV is not established: %s' % unread))
+                'That is not this disk\'s LV any more (%s), so this tool does not close it' % why if lost == 'moved' else
+                'Whether that is still this disk\'s LV is not established: %s' % why))
     used, gaps = used_since(a, hv, sr, vdi, row)
     if used or gaps:
         return 'report', ('%s its QCOW2 image, and %s. Its close would write its old tables over what another host '
@@ -16972,7 +16986,8 @@ def c03_tap(a, opts, hv, domid, sr, vdi, sr_type, vref, rows, state, at, gone_vd
             [], [], [], None
     tap = {'pid': row['pid'], 'minor': row['minor'], 'start': (info or {}).get('start'),
            'start_ticks': (info or {}).get('start_ticks'), 'kind': kind,
-           'listed': not row.get('unlisted'), 'state': row['state'], 'path': row.get('path'), 'writes': h['writes']}
+           'listed': not row.get('unlisted'), 'state': row['state'], 'path': row.get('path'), 'type': row.get('type'),
+           'writes': h['writes']}
     if kind in KILLED and vref is not None and m.vdis[vref].get('cbt_enabled'):
         used, gaps = used_since(a, hv, sr, vdi, row)
         tap['inert'] = not used and not gaps
@@ -17882,6 +17897,7 @@ def forgotten(a, hv, sr, vdi, by_name=True, node_fix=False):
     if rows is None:
         tap_why(why, unknowns, waits)
         rows = []
+    deleted = vref is None and sr_type in LVM_SR_TYPES and lv_deleted(a, hv, rows, sr, vdi)
     if rows:
         tp, tu, tw, te, tap = c03_tap(a, None, hv, None, sr, vdi, sr_type, vref, rows, state, at, gone_vdi=True)
         problems.extend(tp)
@@ -17903,7 +17919,7 @@ def forgotten(a, hv, sr, vdi, by_name=True, node_fix=False):
                 problems.append('tapdisk pid %s serves it as %s, a kind this tool does not close' % (tap['pid'],
                                                                                                row.get('type')))
             outside = [p for p in imgs if not sr_image(p, sr, roots)]
-            if sr_type not in FILE_SR_TYPES and not ours:
+            if sr_type not in FILE_SR_TYPES and not ours and not deleted:
                 if imgs:
                     problems.append('tapdisk pid %s has %s open' % (tap['pid'], ', '.join(imgs[:2])))
                 elif not paused and not closed_only(row['state']) and (stale or not end):
@@ -18030,6 +18046,11 @@ def forgotten(a, hv, sr, vdi, by_name=True, node_fix=False):
         if lv is not None:
             evidence.append('SM counts %s, which SM\'s detach would give back: this tool does that through SM once nothing '
                             'uses the disk there' % counts_text(lv, hv.name))
+        if phy is not None:
+            plan['phy'] = {'target': phy.get('target')}
+    elif deleted:
+        evidence.append('its LV is deleted: what is left of its activation on %s (the device-mapper device, SM\'s count) '
+                        'is a finding of its own (C16) once this is gone' % hv.name)
         if phy is not None:
             plan['phy'] = {'target': phy.get('target')}
     elif vref is not None and sr_type == 'linstor':
@@ -19026,6 +19047,7 @@ def c03_lv_part(it):
 
 def footprint_of(cv, sr, vdi, strict=False, allow=None, key=True):
     left, unknown = [], []
+    gone_vdi = strict and cv.audit.model.vdi_by_uuid.get(vdi) is None
     if cv.taps is None or cv.backend is None or cv.phy_list is None:
         unknown.append('whether anything of it is left is not established (%s)'
                        % cv.why('tapdisks', 'backend', 'phy'))
@@ -19043,7 +19065,6 @@ def footprint_of(cv, sr, vdi, strict=False, allow=None, key=True):
             left.append('its backend node is still there')
         if (sr, vdi) in cv.phy:
             left.append('its phy link is still there')
-        gone_vdi = strict and cv.audit.model.vdi_by_uuid.get(vdi) is None
         if gone_vdi and (sr, vdi) in cv.attach_info:
             left.append('its attach_info file is still there')
         if gone_vdi and cv.nbdlinks is None:
@@ -19053,7 +19074,7 @@ def footprint_of(cv, sr, vdi, strict=False, allow=None, key=True):
     if cv.sr_type(sr) in LVM_SR_TYPES:
         if cv.smrefs is None or cv.blockmap is None:
             unknown.append('whether its LV is still active is not established')
-        else:
+        elif not (gone_vdi and lv_deleted(cv.audit, cv, [], sr, vdi)):
             rc = (cv.smrefs.get('lvm-' + sr) or {}).get(vdi)
             planned = allow is not None and rc is not None and rc.split() == [str(x) for x in allow]
             if rc is not None and not planned:
@@ -21078,7 +21099,7 @@ def eval_orphan_end(a, opts, hv, row, vu):
                 'minor': row['minor'], 'vdi': vu, 'sr': sr['uuid'], 'domid': None, 'pins': [], 'steps': ['end', 'free'],
                 'tap': {'pid': row['pid'], 'minor': row['minor'], 'start': info.get('start'),
                         'start_ticks': info.get('start_ticks'), 'kind': 'stale', 'listed': True, 'state': row['state'],
-                        'path': row.get('path'), 'writes': h['writes']}}
+                        'path': row.get('path'), 'type': row.get('type'), 'writes': h['writes']}}
     return ev(k, 'C14', verdict, hv.uuid, title, reason, evidence,
               sig=[row['pid'], row['minor'], row.get('path'), vu, kind, h['writes']], item=item if verdict == FIX else None)
 
@@ -23637,8 +23658,8 @@ def domain_end(a, hv, domid, skip=()):
             problems.extend('%s: %s' % (name, x) for x in p[:2])
             unknowns.extend(u + ([unread] if unread else []))
             if kind == 'stale':
-                taps.append({'pid': row['pid'], 'minor': row['minor'], 'start': start, 'path': row['path'], 'sr': sr,
-                             'vdi': vdi})
+                taps.append({'pid': row['pid'], 'minor': row['minor'], 'start': start, 'path': row['path'],
+                             'type': row['type'], 'sr': sr, 'vdi': vdi})
         if m.vdis[vref].get('cbt_enabled') and [t for t in taps if t['vdi'] == vdi]:
             evidence.append('VDI %s has changed block tracking on: SM may switch it off at its next start, and its '
                             'next backup is a full one then' % vdi)
@@ -27650,7 +27671,7 @@ def node_after_desc(it):
 
 
 END_WHY = {'deadring': u'its close never returns: a dead ring', 'wedged': u'it answers control requests with errors',
-           'stale': u'a close would write its old block table over the disk'}
+           'stale': u'a close would write its old block table'}
 
 
 def left_desc(x, what):
@@ -30726,7 +30747,7 @@ class Engine(object):
             why = self.minor_left_over(it, h, pre['minor']) if pre.get('minor') is not None else None
             if why:
                 self.item_step(it, u'tap minor %d not released (a later run does it)' % pre['minor'], u'note', why=why)
-            back = self.audit(hosts=[h.uuid], smlog=False)
+            back = self.audit(hosts=[h.uuid], smlog=False, vgs=self.gone_vg(it, h))
             bv = back.view(back.model.host_by_uuid[h.uuid])
             left, unknown = footprint_of(bv, it['sr'], it['vdi'], strict=True)
             if not it.get('gone'):
@@ -33006,7 +33027,7 @@ class Engine(object):
         notes = self.run_steps(it, h, fresh, it['steps'])
         if notes is None:
             return
-        a = self.audit(hosts=[h.uuid], smlog=False)
+        a = self.audit(hosts=[h.uuid], smlog=False, vgs=self.gone_vg(it, h))
         hv = a.view(a.model.host_by_uuid[h.uuid])
         left, unknown = footprint_of(hv, it['sr'], it['vdi'], strict=True, key=False)
         if 'free' in (it.get('steps') or []) and hv.taps is not None:
@@ -33249,7 +33270,8 @@ class Engine(object):
             return self.chain_stop(it, h, done, why)
         kind = hv.tap_health([r for r in hv.live_taps() if r['pid'] == tp['pid']][0])['kind']
         args = {'sr': it.get('sr'), 'vdi': it.get('vdi'), 'pid': tp['pid'], 'minor': tp['minor'], 'start': tp['start'],
-                'start_ticks': tp.get('start_ticks'), 'path': tp.get('path'), 'writes': tp.get('writes'),
+                'start_ticks': tp.get('start_ticks'), 'path': tp.get('path'), 'type': tp.get('type'),
+                'writes': tp.get('writes'),
                 'kind': tp['kind'] if kind == 'clean' else kind, 'domid': it.get('domid'), 'run_id': self.run_id,
                 'node': {'rdev': node['rdev'], 'ino': node['ino']} if node and node['kind'] == 'block' else None,
                 'remove': not tp.get('inert'), 'orphan': it['cls'] == 'C14'}
@@ -33989,8 +34011,15 @@ class Engine(object):
         if text is not None:
             self.result(it, 'fixed', text)
 
+    def gone_vg(self, it, h):
+        m = self.item_model()
+        sref = m.sr_by_uuid.get(it['sr'])
+        if m.vdi_by_uuid.get(it['vdi']) is None and sref and m.srs[sref]['type'] in LVM_SR_TYPES:
+            return {h.uuid: ['VG_XenStorage-' + it['sr']]}
+        return None
+
     def c03_verify(self, it, h):
-        a = self.audit(hosts=self.sr_hosts(it['sr'], h), smlog=False)
+        a = self.audit(hosts=self.sr_hosts(it['sr'], h), smlog=False, vgs=self.gone_vg(it, h))
         m = a.model
         hv = a.view(m.host_by_uuid[h.uuid])
         left, note = [], ''
@@ -34334,7 +34363,7 @@ class Engine(object):
         if not r.ok:
             self.fail_item(it, 'xe host-sm-dp-destroy allow-leak=true %s%s' % (
                 r.why(), ', so whether xapi forgot the datapath is not established' if r.timed_out else ''))
-        check = self.audit(hosts=[h.uuid], smlog=False)
+        check = self.audit(hosts=[h.uuid], smlog=False, vgs=self.gone_vg(it, h))
         cv = check.view(check.model.host_by_uuid[h.uuid])
         if cv.claim is None:
             self.fail_item(it, 'storage.db on %s cannot be read back: %s' % (h.name, cv.sdb_error))
